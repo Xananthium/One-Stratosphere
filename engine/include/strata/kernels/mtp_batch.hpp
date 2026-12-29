@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/kernels/draft_exit.hpp"
+#include "strata/kernels/draft_budget.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
 
@@ -19,6 +20,8 @@ struct MtpRow {
     void* candidates;
     int depth, j;
     float min_p;
+    DraftProgress draft{};
+    float* features = nullptr;
 };
 
 #if STRATA_CUDA_DRAFT_EXIT
@@ -46,7 +49,7 @@ bool mtp_attention_supported();
 void mtp_attention(const MtpRow* rows, int n, const float* q, const int32_t* ids,
                    const int32_t* steps, int64_t cap, const QsaShapes& shape,
                    float* output, cudaStream_t stream);
-void mtp_sample(const MtpRow* rows, int n, float* logits, int nv, const int32_t* vocab,
+void mtp_sample(MtpRow* rows, int n, float* logits, int nv, const int32_t* vocab,
                 const int32_t* inverse, int full_vocab, const int32_t* steps, int32_t* ids,
                 float* probabilities, int gate_pick, float scale, cudaStream_t stream);
 #endif

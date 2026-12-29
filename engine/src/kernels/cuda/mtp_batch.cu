@@ -23,32 +23,82 @@ __global__ void gather(MtpInputs inputs, MtpRow* rows, float* residual, int stri
     }
 }
 
-// One warp per slot. A stopped slot has no next cell, a zero attention
-// width and a valid embedding/rotary index for the remaining dense passes.
-__global__ void advance(cudaGraphConditionalHandle handle, MtpRow* rows, int32_t* tokens,
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+// Adapted from vllm/v1/worker/gpu/spec_decode/draft_early_exit.py
+// (_draft_early_exit_kernel, cfafcf14164b6e54868c8fe9164c90e72509705d).
+// The tile's [request, position] grid fits a warp. Each row has its own
+// depth and may opt out. Rank all actual adaptive proposals so far, but
+// only charge and predict another step for rows still able to draft.
+constexpr int columns = spec::AcceptanceFit::max_steps;
+static_assert(columns * MtpInputs::capacity == 32);
+constexpr unsigned full = 0xffffffffu;
+
+template<class T>
+__device__ T tile_sum(T value) {
+    for (int offset = columns; offset < 32; offset *= 2)
+        value += __shfl_xor_sync(full, value, offset);
+    return value;
+}
+
+__device__ bool draft_again(const DraftProgress& d, int col, bool adaptive, bool candidate) {
+    const int budget = tile_sum(adaptive ? d.plan.budget : 0);
+    if (budget <= 0) return false;
+    const float threshold = tile_sum(candidate ? d.plan.threshold : 0.0f);
+    if (!(threshold > 0.0f)) return true;
+
+    const bool drafted = adaptive && col < d.drafted;
+    const int count = __popc(__ballot_sync(full, drafted));
+    float edge = 0.0f;
+    if (budget <= count) {
+        // The bit patterns of nonnegative survival probabilities sort like
+        // their values. Find the largest one reached by at least budget lanes.
+        const int bits = drafted ? __float_as_int(d.survival[col]) : -1;
+        int lo = 0, hi = __float_as_int(1.0f);
+        while (lo < hi) {
+            const int mid = lo + (hi - lo + 1) / 2;
+            if (__popc(__ballot_sync(full, bits >= mid)) >= budget) lo = mid;
+            else hi = mid - 1;
+        }
+        edge = __int_as_float(lo);
+    }
+    const float predicted = candidate ? d.survival[d.drafted - 1] * d.confidence : 0.0f;
+    const float delta = predicted - edge;
+    const float gain = tile_sum(delta < 0.0f ? 0.0f : delta);  // preserve a real NaN
+    return !(gain < threshold);
+}
+
+// A stopped slot has no next cell, a zero attention width and a valid
+// embedding/rotary index for the remaining dense passes.
+__global__ void advance(cudaGraphConditionalHandle handle, MtpRow* rows, int n, int32_t* tokens,
                         int32_t* steps, int32_t* positions, int heads, const int32_t* ids,
                         const float* probabilities) {
-    const int t = threadIdx.y, lane = threadIdx.x;
-    auto& r = rows[t];
-    int more = 0;
-    if (lane == 0 && r.j < r.depth) {
-        const float p = probabilities[t];
-        const int j = r.j++;
-        r.tokens[j] = ids[t];
-        r.probabilities[j] = p;
-        more = r.j < r.depth && (!(r.min_p > 0.0f) || p >= r.min_p);
-        if (!more) r.j = r.depth;
+    const int t = threadIdx.x / columns, col = threadIdx.x % columns;
+    auto& r = rows[t < n ? t : 0];
+    const int j = r.j;
+    const bool live = t < n && j < r.depth;
+    const float p = live ? probabilities[t] : 0.0f;
+    const bool adaptive = t < n && r.params && r.draft.plan.budget >= 0;
+    bool more = live && j + 1 < r.depth && (adaptive || !(r.min_p > 0.0f) || p >= r.min_p);
+    if (__any_sync(full, adaptive && more)) {
+        const bool keep = draft_again(r.draft, col, adaptive, adaptive && more);
+        if (adaptive) more &= keep;
     }
-    more = __shfl_sync(0xffffffffu, more, 0);
-    for (int i = t * heads + lane; i < (t + 1) * heads; i += 32)
+    const int any = __any_sync(full, more);
+    if (t >= n) return;
+    for (int i = t * heads + col; i < (t + 1) * heads; i += columns)
         positions[i] = more ? positions[i] + 1 : 0;
-    if (lane == 0) {
+    if (col == 0) {
+        if (live) {
+            r.tokens[j] = ids[t];
+            r.probabilities[j] = p;
+            r.j = more ? j + 1 : r.depth;
+        }
         tokens[t] = more ? ids[t] : 0;
         const int size = more ? steps[t * kStepCount] + 2 : 0;
         reinterpret_cast<int4*>(steps)[t] = make_int4(more ? size - 1 : 0, size, size / 4, size);
+        if (t == 0) cudaGraphSetConditional(handle, any);
     }
-    const int any = __syncthreads_or(more);
-    if (lane == 0 && t == 0) cudaGraphSetConditional(handle, any);
 }
 
 // Same Q4_0 packing as kv_append_q4_steps. A ring's physical page may
@@ -107,7 +157,7 @@ cudaError_t mtp_begin_loop(cudaStream_t stream, cudaGraph_t& graph, cudaGraphCon
 void mtp_advance(cudaGraphConditionalHandle handle, MtpRow* rows, int n, int32_t* tokens,
                  int32_t* steps, int32_t* positions, int heads, const int32_t* ids,
                  const float* probabilities, cudaStream_t stream) {
-    advance<<<1, dim3(32, n), 0, stream>>>(handle, rows, tokens, steps, positions, heads, ids, probabilities);
+    advance<<<1, 32, 0, stream>>>(handle, rows, n, tokens, steps, positions, heads, ids, probabilities);
 }
 
 void mtp_append(const MtpRow* rows, int n, const float* k, const float* v, const int32_t* steps,

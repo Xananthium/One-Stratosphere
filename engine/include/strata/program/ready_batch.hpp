@@ -5,24 +5,6 @@
 
 namespace strata::program {
 
-// Like vLLM's dynamic speculative schedule, choose before the next draws.
-// Count live decoders across pipeline stages. Keep the configured threshold
-// while a slot reads a prompt. Four and eight streams gained on three 3090s.
-template<class Slots>
-bool busy_mtp_decode(const Slots& slots) {
-    int live = 0;
-    for (const auto& s : slots) {
-        if (!s.active || s.stop) continue;
-        if (s.rd_on) return false;
-        ++live;
-    }
-    return live >= 4;
-}
-
-inline float mtp_min_p(float base, bool request_set, bool busy_sampled) {
-    return busy_sampled && !request_set && base > 0 && base < 1 ? 1.0f : base;
-}
-
 // vLLM V1 running queue: spend the remaining token budget in request order.
 // A slot belongs to one outstanding forward pass until its verdict.
 class ReadyBatch {

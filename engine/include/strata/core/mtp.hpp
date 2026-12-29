@@ -36,6 +36,7 @@
 #include <vector>
 
 namespace strata::kernels { struct MtpRow; }
+namespace strata::spec { struct AcceptanceFit; }
 
 namespace strata::core {
 
@@ -201,9 +202,11 @@ public:
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
-    /// When prepared with a confidence gate, `min_p` is this chain's threshold for producing another proposal.
+    /// With a confidence gate, sampled pipeline slots use the adaptive
+    /// budget when a fit is supplied. Other slots use the min_p threshold.
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
-                      int n_early, std::string& err, float min_p = 0.0f);
+                      int n_early, std::string& err, float min_p = 0.0f,
+                      const spec::AcceptanceFit* fit = nullptr, float draft_stop = 0, int draft_budget = 0);
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
@@ -220,6 +223,9 @@ public:
     int chain_count() const { return chain_n_; }   ///< requested depth in flight, actual proposals after chain_poll
     const int32_t* chain_tok() const { return chain_tok_; }
     const float* chain_prob() const { return chain_prob_; }
+    /// After chain_poll until the next launch. logit(max q) for each adaptive
+    /// draft, NaN for unscored, invalid or skipped positions.
+    const float* chain_features() const { return h_prob_ + max_t_; }
 
     double ms_draft = 0, ms_prefill = 0;
     double ms_src = 0;      ///< the host time spent staging the source rows (a cross-card copy when the drafter is on another card)
@@ -330,6 +336,7 @@ private:
     bool force_on_ = false, chain_live_ = false;
     bool chain_confidence_gate_ = false;
     float chain_min_p_ = 0;   ///< host fallback uses the same per-launch confidence as the graph
+    strata::kernels::DraftProgress* chain_progress() const;
     int stream_prio_ = -1;   ///< set_stream_priority
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
@@ -431,6 +438,11 @@ public:
         int depth;  // 0 with prepared batch graphs: append all kept cells, publish no proposals
         float min_p;
         int32_t tokens[strata::kernels::kWindowMaxT];
+        // Optional adaptive stop for sampled pipeline slots. The tile sums
+        // per-slot budgets and thresholds. A null fit keeps the min_p gate.
+        const spec::AcceptanceFit* fit = nullptr;
+        float draft_stop = 0;
+        int draft_budget = 0;
     };
     bool prepare(const std::vector<std::unique_ptr<MtpDrafter>>& slots, std::string& err);
     bool launch(const Request* requests, int count, std::string& err);

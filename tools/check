@@ -2,7 +2,7 @@
 # Offline smoke tests for the serving path. No GPU or model files required.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tests=(batch_read_test prefill_step_test rolling_checkpoints_test slot_kv_plan_test
+tests=(acceptance_estimator_test adaptive_verification_test batch_read_test prefill_step_test rolling_checkpoints_test slot_kv_plan_test
        loan_rules_test routed_stream_test conversation_split_failure_test)
 cmake -S engine -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF \
   -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON

@@ -14,7 +14,9 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/spec/acceptance_estimator.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -53,20 +55,39 @@ struct State {
     ~State() { qsa_state_release_host(kv); }
 };
 
-void compare(const MtpDrafter& a, const MtpDrafter& b, bool sampled, const std::string& label) {
+void compare(const MtpDrafter& a, const MtpDrafter& b, bool sampled, const std::string& label,
+             bool adaptive = false) {
     const size_t n = b.chain_count();
-    require(a.chain_count() == std::max(1, b.chain_count()), label + " depth");
+    require(a.chain_count() == (adaptive ? spec - 1 : std::max(1, b.chain_count())), label + " depth");
     require(!std::memcmp(a.chain_tok(), b.chain_tok(), n * sizeof(int32_t)), label + " token");
     require(!std::memcmp(a.chain_prob(), b.chain_prob(), n * sizeof(float)), label + " confidence bits");
     for (int j = 0; j < spec - 1; ++j) {
         const bool published = sampled && j < int(n);
-        require(bool(a.chain_q(j)) == published && bool(b.chain_q(j)) == published, label + " stale q");
+        require(bool(a.chain_q(j)) == (adaptive || published) && bool(b.chain_q(j)) == published, label + " stale q");
+        if (adaptive && !published)
+            require(!b.chain_tok()[j] && !b.chain_prob()[j] && std::isnan(b.chain_features()[j]),
+                    label + " stale adaptive output");
         if (!published) continue;
         int32_t x[kSpecQStride], y[kSpecQStride];
         check(cudaMemcpy(x, a.chain_q(j), sizeof(x), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(y, b.chain_q(j), sizeof(y), cudaMemcpyDeviceToHost));
         require(!std::memcmp(x, y, sizeof(x)), label + " sparse q step " + std::to_string(j));
+        if (adaptive) {
+            // The private reference never scores its proposals. Reconstruct
+            // logit(max q) independently from the probabilities it published.
+            float q[kSpecQEntries];
+            std::memcpy(q, x + kSpecQEntries, sizeof(q));
+            double tail = 0;
+            for (int i = 1; i < kSpecQEntries && x[i] >= 0; ++i) tail += q[i];
+            constexpr double cap = strata::spec::AcceptanceFit::max_log_odds;
+            const double feature = tail == 0 ? cap : std::clamp(std::log(q[0] / tail), -cap, cap);
+            require(q[0] > 0 && std::abs(feature - b.chain_features()[j]) < 1e-5,
+                    label + " top-q feature step " + std::to_string(j));
+        }
     }
+    // A full-depth oracle intentionally wrote extra cells. Compare entire
+    // rings again after replay from the same prefix at matching depth.
+    if (adaptive && b.chain_count() != a.chain_count()) return;
     // Compare entire rings and mirrors, including abandoned speculative
     // tails and untouched guard pages. Neither path may write a stopped lane.
     const auto& x = a.kv_state();
@@ -267,11 +288,78 @@ void run(const std::string& pack, const std::string& rt, const std::string& shar
     invalid[0].depth = invalid[1].depth = 0;
     invalid[1].p = context;
     require(!batch.launch(invalid, 2, err) && !actual[0]->chain_live(), "invalid KV update was queued");
+
+    // Replay the same prefix beyond the physical ring. Slot 3 alternates
+    // between its private IF graph and the shared WHILE graph. Bias +2
+    // gives p in [.87, .92], -2 gives [.11, .17] for any valid sparse q.
+    // With two slots and budget two, the high row beats the low row's
+    // survival at step one. After two steps it owns both top survivals.
+    const struct { int width, quota; float stop, lead_bias; int expected; bool restore; } replays[] = {
+        {1, 3, .04f, 2, 3, true}, {2, 1, .23f, 2, 2, false},
+        {1, 3, .04f, -2, 1, true},  // low fit after earlier high survival at position two
+        {1, 3, .04f, 2, 3, false}, {4, 3, .40f, 2, 1, false},
+        {1, 0, 0, 2, 1, false}, {4, 3, 0, 2, 3, false},
+    };
+    constexpr int prefix = context - 256;
+    constexpr int order[] = {3, 0, 2, 1};
+    int adaptive_chains = 0, adaptive_proposals = 0;
+    for (const auto& replay : replays) {
+        Request requests[4]{};
+        strata::spec::AcceptanceFit fits[4];
+        if (replay.restore)
+            for (auto* slots : {&reference, &actual})
+                for (auto& d : *slots) d->kv_restore(prefix);
+        for (int t = 0; t < replay.width; ++t) {
+            const int b = order[t];
+            auto& r = requests[t];
+            r.slot = actual[b].get();
+            r.copied = copied[b];
+            r.keep = b + 1;
+            r.p = prefix;
+            r.depth = spec - 1;
+            r.min_p = 1.01f;  // an active fit supersedes the legacy gate
+            fits[t].slope = .01f;
+            for (float& bias : fits[t].bias) bias = t == 0 ? replay.lead_bias : -2.f;
+            r.fit = &fits[t];
+            r.draft_budget = replay.quota;
+            r.draft_stop = replay.stop;
+            for (int i = 0; i < r.keep; ++i) r.tokens[i] = rng() % g.n_vocab;
+            SamplerParams sp;
+            sp.seed = (uint64_t(rng()) << 32) | rng();
+            sp.top_k = std::array{17, 1, 32, 64}[b];
+            sp.top_p = .97f;
+            sp.temperature = .9f;
+            sp.penalty_last_n = 4096;
+            sp.penalty_repeat = 1.05f;
+            for (auto* slots : {&reference, &actual}) {
+                auto& d = *(*slots)[b];
+                d.set_draft_sampling(sp);
+                d.set_draft_history(history.data(), history.size(), r.tokens[r.keep - 1]);
+                require(d.coupled() && !d.chain_q(0), "adaptive sampler reuse");
+            }
+            auto& full = *reference[b];
+            check(cudaStreamWaitEvent(full.stream(), r.copied, 0));
+            require(full.chain_launch(r.keep, r.tokens, r.p, r.keep - 1, nullptr, 0, r.depth, 0, err), err);
+        }
+        require(batch.launch(requests, replay.width, err), err);
+        for (int t = 0; t < replay.width; ++t) {
+            const int b = order[t];
+            const auto label = "adaptive chain " + std::to_string(++adaptive_chains) + ", slot " + std::to_string(b);
+            for (auto* d : {reference[b].get(), actual[b].get()}) {
+                require(d->chain_live() && !d->chain_q(0), label + " in-flight q");
+                require(d->idle(err) && d->chain_poll(err) == 1, label + " stream join " + err);
+            }
+            require(actual[b]->chain_count() == replay.expected, label + " adaptive stop");
+            compare(*reference[b], *actual[b], true, label, true);
+            adaptive_proposals += actual[b]->chain_count();
+        }
+    }
     for (auto e : copied) check(cudaEventDestroy(e));
     set_native_embed(nullptr);
     std::printf("mtp_batch_parity: PASS 39 chains, 9 KV only, %d proposals, %d sampled, %d trimmed, ring wrap %d. "
-                "Two 4x3 windows, wall ms total: private %.3f, batched %.3f\n", proposals, sampled, trimmed,
-                wrap, ms[0], ms[1]);
+                "Two 4x3 windows, wall ms total: private %.3f, batched %.3f. "
+                "Adaptive: %d chains, %d proposals at position %d\n", proposals, sampled, trimmed,
+                wrap, ms[0], ms[1], adaptive_chains, adaptive_proposals, prefix);
 }
 }  // namespace
 

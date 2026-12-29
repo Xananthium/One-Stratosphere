@@ -460,23 +460,6 @@ int main() {
     CHECK(visit(visit,0,0) == 0);
     CHECK(layouts == 42743 && shapes.size() == 32 && shared_shapes.size() == 16);
     {
-        using strata::program::busy_mtp_decode;
-        using strata::program::mtp_min_p;
-        struct Slot { bool active = true, stop = false, rd_on = false; };
-        Slot slots[5];
-        slots[4].active = false;
-        CHECK(busy_mtp_decode(slots));
-        slots[3].stop = true;
-        CHECK(!busy_mtp_decode(slots));
-        slots[3].stop = false;
-        slots[4] = {true, false, true};
-        CHECK(!busy_mtp_decode(slots));
-        CHECK(mtp_min_p(0.7f, false, true) == 1.0f);
-        CHECK(mtp_min_p(0.5f, false, true) == 1.0f);
-        CHECK(mtp_min_p(0.7f, false, false) == 0.7f);
-        CHECK(mtp_min_p(0.7f, true, true) == 0.7f);
-        CHECK(mtp_min_p(0.0f, false, true) == 0.0f);
-        CHECK(mtp_min_p(1.0f, false, true) == 1.0f);
         // A smaller slot fills the remaining row. The skipped sampled
         // chain gets the next pass intact even after slot zero completes.
         ReadyBatch batch(3);

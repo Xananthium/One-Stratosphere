@@ -972,6 +972,27 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     return n_keep;
 }
 
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+// Adapted from vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py,
+// cfafcf14164b6e54868c8fe9164c90e72509705d. The sampler already normalized
+// the sparse, temperature-scaled q. Sum q except for exactly one maximum:
+// tail / top equals the shifted complement sumexp, even if top rounds to 1.
+// Using the drawn entry here would condition verification on the draw.
+__device__ void score_draft(DraftProgress& draft, float* features, int j, float top, float tail) {
+    for (int d = 16; d; d >>= 1) tail += __shfl_down_sync(kFullMask, tail, d);
+    if (threadIdx.x != 0) return;
+    constexpr float limit = spec::AcceptanceFit::max_log_odds;
+    const bool valid = top > 0.0f && isfinite(top) && isfinite(tail);
+    const float x = valid ? fminf(limit, fmaxf(-limit, -logf(tail / top))) : __int_as_float(0x7fc00000);
+    if (features) features[j] = x;
+    const auto& fit = draft.plan.fit;
+    const float p = valid ? 1.0f / (1.0f + expf(-(fit.slope * x + fit.bias[j]))) : 0.0f;
+    draft.drafted = j + 1;
+    draft.confidence = p;
+    draft.survival[j] = j ? draft.survival[j - 1] * p : p;
+}
+
 /// The drafter's last kernel in probabilistic mode (replaces `coupled_merge_kernel`): the merge of the draft head's
 /// block lists, the chain's distribution q over them, ONE draw from q with the drafter's own Philox stream
 /// (counter = the verifying row's position | kSpecCtrDraft - not the verifier's uniform), and q itself - the
@@ -983,11 +1004,13 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv,
                         const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
                         const int* __restrict__ sub_to_id, int* __restrict__ ring, int cap, int j,
                         int* __restrict__ out_id, float* __restrict__ out_prob, int* __restrict__ qrow, int gate_pick, float tscale,
-                        const MtpRow* slots = nullptr) {
+                        MtpRow* slots = nullptr, DraftProgress* draft = nullptr, float* features = nullptr) {
     if constexpr (Mtp) {
         const int t = blockIdx.x;
-        const auto& slot = slots[t];
+        auto& slot = slots[t];
         if (!slot.params || slot.j >= slot.depth) return;
+        draft = &slot.draft;
+        features = slot.features;
         dp = slot.params;
         ring = slot.history;
         j = slot.j;
@@ -1035,17 +1058,22 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv,
         __syncwarp();
     }
     // q's list in token ids (the subset's index mapped back), -1 after the last entry
+    float tail = 0;
     for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
         if (i < n_keep) {
             const int s = sel_ids[i];
             qrow[i] = sub_to_id != nullptr ? sub_to_id[s] : s;
-            ((float*) qrow)[strata::core::kSpecQEntries + i] = (float) ex[i];
+            const float q = (float) ex[i];
+            ((float*) qrow)[strata::core::kSpecQEntries + i] = q;
+            if (i) tail += q;
         } else {
             qrow[i] = -1;
             ((float*) qrow)[strata::core::kSpecQEntries + i] = 0.0f;
         }
     }
     __syncwarp();
+    if (draft && draft->plan.budget >= 0)
+        score_draft(*draft, features, j, n_keep ? (float) ex[0] : 0.0f, tail);
     if (lane == 0) {
         const int s = sel_ids[pick[0]];
         const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
@@ -1386,22 +1414,37 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 }
 
 #if STRATA_CUDA_DRAFT_EXIT
-// Each slot already owns a graph per depth. A skipped step leaves the last
-// confidence untouched, so all deeper steps skip too, without host polling.
-__global__ void continue_draft(cudaGraphConditionalHandle handle, const float* confidence, const int32_t* threshold_bits) {
-    const float threshold = __int_as_float(*threshold_bits);
-    cudaGraphSetConditional(handle, !(threshold > 0.0f) || *confidence >= threshold);
+// Single-row specialization of vLLM's _draft_early_exit_kernel (same revision
+// as score_draft). Once the budget is filled, the edge is at least the
+// latest survival. A skipped body never advances drafted, so no deeper IF
+// can use a stale tail from another replay.
+__global__ void continue_draft(cudaGraphConditionalHandle handle, const float* confidence,
+                               const int32_t* threshold_bits, const DraftProgress* draft, int step) {
+    bool more;
+    if (draft && draft->plan.budget >= 0) {
+        const int budget = draft->plan.budget;
+        more = step > 0 && draft->drafted == step && budget > 0;
+        if (more) {
+            const float predicted = draft->survival[step - 1] * draft->confidence;
+            const float gain = step < budget || isnan(predicted) ? predicted : 0.0f;
+            more = !(gain < draft->plan.threshold);
+        }
+    } else {
+        const float threshold = __int_as_float(*threshold_bits);
+        more = !(threshold > 0.0f) || *confidence >= threshold;
+    }
+    cudaGraphSetConditional(handle, more);
 }
 
 cudaError_t begin_draft_step(cudaStream_t stream, const float* confidence, const int32_t* threshold_bits,
-                            cudaGraph_t& parent) {
+                            cudaGraph_t& parent, const DraftProgress* draft, int step) {
     cudaGraphConditionalHandle handle;
     cudaGraphNode_t decide, branch;
     cudaError_t e = cudaGraphCreate(&parent, 0);
     if (e != cudaSuccess) return e;
     e = cudaGraphConditionalHandleCreate(&handle, parent);
     if (e != cudaSuccess) return e;
-    void* args[] = {&handle, &confidence, &threshold_bits};
+    void* args[] = {&handle, &confidence, &threshold_bits, &draft, &step};
     cudaKernelNodeParams kernel{};
     kernel.func = (void*) continue_draft;
     kernel.gridDim = kernel.blockDim = dim3(1);
@@ -1546,7 +1589,7 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
 // The same three passes as a single speculative draw. Greedy columns keep
 // their argmax and full softmax confidence. Only sampled columns advance
 // their history and publish a distribution in their private verifier buffer.
-void mtp_sample(const MtpRow* rows, int n, float* logits, int nv, const int32_t* vocab,
+void mtp_sample(MtpRow* rows, int n, float* logits, int nv, const int32_t* vocab,
                 const int32_t* inverse, int full_vocab, const int32_t* steps, int32_t* ids,
                 float* probabilities, int gate_pick, float scale, cudaStream_t stream) {
     constexpr int cap = strata::core::kCoupledHistCap;
@@ -1563,7 +1606,8 @@ void mtp_sample(const MtpRow* rows, int n, float* logits, int nv, const int32_t*
 
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream) {
+                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale,
+                       void* stream, DraftProgress* draft, float* features) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
@@ -1578,7 +1622,8 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,
-                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
+                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale,
+                                             nullptr, draft, features);
     coupled_check("spec_draft merge");
 }
 

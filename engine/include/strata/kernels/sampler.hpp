@@ -13,6 +13,8 @@
 
 namespace strata::kernels {
 
+struct DraftProgress;
+
 struct SamplerParams {
     int top_k = 20;              // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
     float top_p = 0.95f;         // 1.0 disables the filter
@@ -105,9 +107,12 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 // q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the
 // drafter's mapped host memory; host-readable once the stream has synced).  *out_prob is q's top probability, or the
 // drawn token's own when gate_pick (what --spec-min-p gates a further draft on).
+// With an active draft budget, also publish logit(max q) in features[j] and
+// update draft on device for the next conditional node.
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale,
+                       void* stream, DraftProgress* draft = nullptr, float* features = nullptr);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
 // out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the

@@ -43,6 +43,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
@@ -93,6 +94,19 @@ namespace strata::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
+
+// The singleton round already copies the selected row, output row and min_p
+// from mapped storage. Append only the plan to that copy. The sampler builds
+// the remaining prefix state in the device arena as each step executes.
+constexpr int kPlanWord = 3;
+constexpr int kPlanEnd = kPlanWord + sizeof(kernels::DraftBudget) / sizeof(int32_t);
+constexpr int kRowWords = kPlanWord + sizeof(kernels::DraftProgress) / sizeof(int32_t);
+static_assert(alignof(kernels::DraftProgress) == alignof(int32_t) && kPlanEnd * sizeof(int32_t) <= 64);
+static_assert(spec::AcceptanceFit::max_steps >= kernels::kVerifyNarrowT &&
+              spec::AcceptanceFit::max_steps * sizeof(float) <= 64);
+void clear_features(float* features) {
+    std::fill_n(features, spec::AcceptanceFit::max_steps, std::numeric_limits<float>::quiet_NaN());
+}
 
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
@@ -471,7 +485,7 @@ bool MtpDrafter::allocate_workspace(bool batch, std::string& err) {
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(kRowWords);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         // The batch loop consumes the entire input before writing its output.
         R_ = b.take<float>(T * HC * N);
@@ -721,6 +735,14 @@ bool MtpDrafter::setup_inverse(std::string& err) {
 const int32_t* MtpDrafter::chain_q(int j) const {
     if (!pipeline_sampling_ || !coupled_active_ || !m_q_ || chain_live_ || j < 0 || j >= q_count_) return nullptr;
     return m_q_ + (size_t) j * kSpecQStride;
+}
+
+strata::kernels::DraftProgress* MtpDrafter::chain_progress() const {
+#if STRATA_CUDA_DRAFT_EXIT
+    if (chain_confidence_gate_ && pipeline_sampling_ && !owns_draft_head_)
+        return reinterpret_cast<kernels::DraftProgress*>(row_ + kPlanWord);
+#endif
+    return nullptr;
 }
 
 bool MtpDrafter::setup_coupled(std::string& err) {
@@ -1483,7 +1505,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
             if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
                 spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
-                                  spec_gate_pick(), spec_draft_temp_scale(), cs);
+                                  spec_gate_pick(), spec_draft_temp_scale(), cs, chain_progress(), m_prob_ + max_t_);
             else
                 coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
@@ -1576,7 +1598,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     const int64_t N = g_->n_embd, NH = g_->n_head;
     // the draft round's seven inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
     const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
-                              {row_, m_row_, chain_confidence_gate_ ? 3 : 2},
+                              {row_, m_row_, coupled && chain_progress() ? kPlanEnd : (chain_confidence_gate_ ? 3 : 2)},
                               {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 7, cs_);
@@ -1610,7 +1632,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraph_t parent = nullptr;
     cudaError_t begin;
 #if STRATA_CUDA_DRAFT_EXIT
-    if (chain_confidence_gate_) begin = begin_draft_step(cs_, probs_, row_ + 2, parent);
+    if (chain_confidence_gate_)
+        begin = begin_draft_step(cs_, probs_, row_ + 2, parent, coupled ? chain_progress() : nullptr, j);
     else
 #endif
         begin = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
@@ -1894,6 +1917,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     if (chain_confidence_gate_) h_row_[2] = 0;   // the synchronous caller decides when to launch each step
+    h_row_[kPlanWord] = -1;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
@@ -2224,6 +2248,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
         const auto& r = requests[i];
         if (r.depth) { chains[n_chains++] = &r; continue; }
         auto& d = *r.slot;
+        clear_features(d.h_prob_ + d.max_t_);
         if (!prefix(r, r.keep, false) || !check(cudaEventRecord(d.ev_chain_, d.cs_))) return false;
         d.chain_n_ = d.steps_seen_ = d.chain_early_ = 0;
         d.chain_live_ = true;
@@ -2235,7 +2260,8 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
         if (!width() || count == 1) {
             const auto& r = **tile++;
             if (!check(cudaStreamWaitEvent(r.slot->cs_, r.copied, 0)) ||
-                !r.slot->chain_launch(r.keep, r.tokens, r.p, r.keep - 1, nullptr, 0, r.depth, 0, err, r.min_p))
+                !r.slot->chain_launch(r.keep, r.tokens, r.p, r.keep - 1, nullptr, 0, r.depth, 0, err,
+                                      r.min_p, r.fit, r.draft_stop, r.draft_budget))
                 return false;
             ++singletons_;
             --count;
@@ -2253,6 +2279,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
             const int a = r.keep - 1;
             const bool sample = d.pipeline_sampling_ && d.coupled_active_;
             std::fill_n(d.h_out_, r.depth, -1);
+            clear_features(d.h_prob_ + d.max_t_);
             if (!prefix(r, a, sample)) return false;
             if (!check(cudaEventRecord(d.ev_step_[0], d.cs_)) ||
                 !check(cudaStreamWaitEvent(w.cs_, d.ev_step_[0], 0))) return false;
@@ -2265,6 +2292,10 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
             in.row = {qsa_attn_pools(d.st_), d.st_.host.k_q4, d.st_.host.v_q4, d.attn_scratch_,
                       d.m_out_, d.m_prob_, sample ? d.cparams_ : nullptr, d.cring_, d.m_q_, d.cscratch_,
                       r.depth, 0, r.min_p};
+            if (sample && r.fit) {
+                in.row.draft.plan = {r.draft_budget, r.draft_stop, *r.fit};
+                in.row.features = d.m_prob_ + d.max_t_;
+            }
         }
         if (!check(mtp_gather(inputs, n, w.batch_rows_, w.Rin_, stride, w.tok_, w.step_,
                               w.pos_, w.g_->n_head, w.cs_)) ||
@@ -2292,7 +2323,8 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
 }
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
-                              int n_out, int n_early, std::string& err, float min_p) {
+                              int n_out, int n_early, std::string& err, float min_p,
+                              const spec::AcceptanceFit* fit, float draft_stop, int draft_budget) {
     const OnDevice on_device(device_);
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
@@ -2319,12 +2351,18 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     // A step skipped by the GPU leaves its output unwritten. Never reuse a
     // previous chain's token or distribution at that position.
-    for (int j = 1; j < n_out; ++j) h_out_[j] = -1;
+    for (int j = 1; j < max_t_ - 1; ++j) h_out_[j] = -1;
+    clear_features(h_prob_ + max_t_);
     h_row_[0] = a;
     h_row_[1] = 0;
     if (chain_confidence_gate_) {
         chain_min_p_ = min_p;
         std::memcpy(h_row_ + 2, &chain_min_p_, sizeof(chain_min_p_));
+        if (sampled && chain_progress()) {
+            const kernels::DraftBudget plan = fit ? kernels::DraftBudget{draft_budget, draft_stop, *fit}
+                                                  : kernels::DraftBudget{};
+            std::memcpy(h_row_ + kPlanWord, &plan, sizeof(plan));
+        }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;

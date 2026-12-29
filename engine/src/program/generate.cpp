@@ -122,6 +122,7 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/prefill_step.hpp"
 #include "strata/program/ready_batch.hpp"
+#include "strata/spec/adaptive_verification.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/serve_progress.hpp"
 #include "strata/program/read_yield.hpp"
@@ -17509,6 +17510,8 @@ int main(int argc, char** argv) {
             bool draft_ready = false;
             std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             strata::core::NativeDraftStats mtp_stats;
+            strata::spec::AdaptiveSlot av;
+            int64_t adaptive_rounds = 0, price_trimmed = 0;
             int64_t sampled_drafts = 0, trimmed_drafts = 0;
             int64_t history_start() const {
                 const int64_t n = (int64_t) ids.size();
@@ -17582,7 +17585,7 @@ int main(int argc, char** argv) {
             // drafter's next drafts, for the window that starts at draft_p (-1: none)
             strata::kernels::SamplerParams sp{};
             double spec_min_p = 0.0;
-            bool spec_min_p_set = false;  // an explicit request overrides load-based scheduling
+            bool spec_min_p_set = false;  // an explicit request owns its draft threshold
             bool lane_ok = false;
             int64_t draft_p = -1;
             int draft_n = 0;
@@ -17608,9 +17611,10 @@ int main(int argc, char** argv) {
             auto r = stats.report();
             if (r.offered)
                 std::fprintf(stderr, "strata batch: slot %d native MTP: %lld of %lld drafts accepted, "
-                                     "max depth %d, peak verifier rows %d, windows %lld, by_position=%s sampled_drafts=%lld trimmed_drafts=%lld\n",
+                                     "max depth %d, peak verifier rows %d, windows %lld, by_position=%s sampled_drafts=%lld trimmed_drafts=%lld adaptive=%lld priced_out=%lld\n",
                              b, (long long)r.accepted, (long long)r.offered, r.depth, stats.peak_rows,
-                             (long long)r.windows, r.positions.c_str(), (long long)bs[b].sampled_drafts, (long long)bs[b].trimmed_drafts);
+                             (long long)r.windows, r.positions.c_str(), (long long)bs[b].sampled_drafts, (long long)bs[b].trimmed_drafts,
+                             (long long)bs[b].adaptive_rounds, (long long)bs[b].price_trimmed);
             return r;
         };
         // STRATA_SPEC_LANES: lane j's drafter holds its slot's conversation's draft K/V for the cells below lane_dk[j]
@@ -18802,6 +18806,18 @@ int main(int argc, char** argv) {
             int peak = 0;
         } packing;
         const bool unified = continuous && pmtp;
+        const bool adaptive_mtp = unified && sample_chains && mtp_batch.width();
+        strata::spec::OnlineAcceptanceEstimator acceptance;
+        strata::spec::ConfidenceHistory population;
+        strata::spec::PipelineCosts pricing;
+        // Only stage zero is timed. Its single outstanding launch is
+        // independent of the extra work the draft head queues on the tail.
+        struct {
+            Clock::time_point start;
+            int64_t kv = 0;
+            uint64_t captures = 0;
+            bool active = false;
+        } stage_price;
         const bool compact_decode = offload_pipeline;
         if (compact_decode || pmtp) {
             // Indexed replay needs one graph per token count and residency mode.
@@ -19362,6 +19378,11 @@ int main(int argc, char** argv) {
             }
             BSlot& sl = bs[(size_t)b];
             sl.n_drafts = d.chain_count();
+            if (sl.av.adaptive) {
+                const int admitted = sl.av.collect(d.chain_features(), sl.n_drafts, population);
+                sl.price_trimmed += sl.n_drafts - admitted;
+                sl.n_drafts = admitted;
+            }
             p4.mark('R', b, sl.n_drafts);
             sl.trimmed_drafts += limit - sl.n_drafts;
             std::copy_n(d.chain_tok(), sl.n_drafts, sl.draft.data());
@@ -19591,9 +19612,19 @@ int main(int argc, char** argv) {
                     sl.checks.clear();
                     nan_flush = true;
                 }
+            bool scored = false;
             for (Blk& blk : blks) {
                 BSlot& sl = bs[(size_t) blk.b];
                 if (!sl.active) continue;   // it ended above (non-finite logits) or before this window
+                if (sl.av.adaptive && !blk.rd && !sl.w_lk && !sl.stop && G.q[blk.f]) {
+                    // The commit loop stops before a matching EOS. It was
+                    // accepted by the verifier, and nothing after it was graded.
+                    const bool eos_match = blk.keep < blk.n &&
+                        outb[blk.f + blk.keep - 1] == G.tok[blk.f + blk.keep];
+                    acceptance.observe(slot_mtp[blk.b]->chain_features(), sl.av.predictions,
+                                       eos_match ? blk.keep : blk.n - 1, blk.keep - 1 + int(eos_match));
+                    scored = true;
+                }
                 auto ends = [&](const char* fin) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     char rd_txt[40] = "";   // (STRATA_SLOT_READ: what the slot's own read of the turn took)
@@ -19696,9 +19727,12 @@ int main(int argc, char** argv) {
             }
             // Gather this verdict's chains now. Each keeps a private history,
             // sampling state and KV ring. No waiting for another window.
-            const bool busy = unified && sample_chains && !in_prompt_read && strata::program::busy_mtp_decode(bs);
+            if (scored) acceptance.step();
             strata::core::MtpBatch::Request drafts[strata::kernels::kVerifyMaxT];
-            int n_drafts = 0;
+            strata::spec::AdaptiveVerification verification;
+            strata::spec::AdaptiveSlot* adaptive[strata::kernels::kVerifyMaxT]{};
+            int n_drafts = 0, n_adaptive = 0;
+            int64_t kv = 0;
             for (const Blk& blk : blks) {
                 BSlot& sl = bs[(size_t) blk.b];
                 // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
@@ -19724,7 +19758,28 @@ int main(int argc, char** argv) {
                     ? (int)std::max<int64_t>(minimum, std::min<int64_t>({pm_drafts, o.max_context - sl.p,
                         strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1})) : minimum;
                 if (r.depth) stage_draft_sampling(blk.b, sl);
-                r.min_p = strata::program::mtp_min_p((float)sl.spec_min_p, sl.spec_min_p_set, busy && r.slot->coupled());
+                sl.av.adaptive = adaptive_mtp && r.depth && r.slot->coupled() && !sl.spec_min_p_set;
+                r.min_p = sl.av.adaptive ? 0.0f : (float)sl.spec_min_p;
+                if (sl.av.adaptive) {
+                    ++sl.adaptive_rounds;
+                    sl.av.fit = acceptance.fit();  // immutable while this slot is in flight
+                    r.fit = &sl.av.fit;
+                    adaptive[n_drafts - 1] = &sl.av;
+                    verification.add(n_drafts - 1, sl.av, r.depth, population);
+                    ++n_adaptive;
+                    kv += sl.p + 1;
+                }
+            }
+            if (n_adaptive) {
+                int live = 0;
+                for (const auto& s : bs) live += s.active && !s.stop && !s.rd_on;
+                const auto costs = pricing.price(n_adaptive, live, n_pipe, kv, mtp_batch.width());
+                const auto plan = verification.plan(n_adaptive, pm_drafts, pmtp_rows_per_group, costs);
+                for (int i = 0; i < n_drafts; ++i) if (adaptive[i]) {
+                    drafts[i].draft_budget = plan.quota[i];
+                    drafts[i].draft_stop = plan.stop / n_adaptive;
+                    adaptive[i]->row_price = plan.row_price;
+                }
             }
             if (!mtp_batch.launch(drafts, n_drafts, err)) {
                 std::printf("ERR batch MTP: %s\n", err.c_str());
@@ -19949,6 +20004,10 @@ int main(int argc, char** argv) {
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
                 stage_group[(size_t) k] = -1;
                 PGroup& G = pg[(size_t) gi];
+                if (k == 0 && stage_price.active && stage_price.captures == strata::core::Verifier::graphs_made()) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - stage_price.start).count();
+                    pricing.observe(G.S, stage_price.kv, ms);
+                }
                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
                 // the last stage: the group's picks
                 const int32_t* outb = vk.batch_out();
@@ -20227,6 +20286,16 @@ int main(int argc, char** argv) {
                         const int64_t from = ps.history_start();
                         ver.set_slot_history(grows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
                     }
+                }
+                if (k == 0 && adaptive_mtp) {
+                    stage_price.active = !in_prompt_read;
+                    stage_price.kv = 0;
+                    for (int t = 0; t < G.S; ++t) if (!t || G.rows[t] != G.rows[t - 1]) {
+                        stage_price.kv += G.pos[t] + 1;
+                        if (bs[G.rows[t]].rd_on) stage_price.active = false;
+                    }
+                    stage_price.captures = strata::core::Verifier::graphs_made();
+                    stage_price.start = Clock::now();
                 }
                 const auto p4_l0 = p4.now();
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err, G.q,
