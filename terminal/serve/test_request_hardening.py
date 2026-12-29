@@ -139,9 +139,15 @@ class Hardening(unittest.TestCase):
         req = {"repeat_penalty": 1.3, "repetition_penalty": 1.05, "repeat_last_n": 9, "penalty_last_n": 32}
         check_request_sampling(req)
         self.assertEqual((req["repetition_penalty"], req["penalty_last_n"]), (1.05, 32))
-        req = {"repeat_last_n": 0}                      # off / -1: the engine's default window, nothing is set
+        from serve.server import StrataEngine
+        req = {"repeat_penalty": 1.1, "repeat_last_n": 0}
+        check_request_sampling(req)
+        self.assertEqual(req["penalty_last_n"], 0)
+        self.assertIn("penalty_last_n=0", StrataEngine.sampling_keys(req).split())
+        req = {"repeat_penalty": 1.1, "repeat_last_n": -1}
         check_request_sampling(req)
         self.assertNotIn("penalty_last_n", req)
+        self.assertIn("penalty_last_n=64", StrataEngine.sampling_keys(req).split())
         with self.assertRaises(ValueError):
             check_request_sampling({"repeat_penalty": "abc"})
         self.assertEqual(sampling_defaults_from_config({"sampling": {"repeat_penalty": 1.1, "repeat_last_n": 256}}),

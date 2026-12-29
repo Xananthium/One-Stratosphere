@@ -1,22 +1,4 @@
-"""Ed25519 signatures for the update feed and the engine components, with no third-party package.
-
-The packaged Control ships a pinned CPython with hash-locked wheels; adding a crypto wheel for one signature check would
-widen that lock for no gain. Ed25519 (RFC 8032) is small enough to carry here: verification is what every installed PC
-runs, signing is what the owner's release machine runs (`packaging/feed_tool.py`). Both are checked against the RFC's
-test vectors in tests/terminal/test_update_feed.py.
-
-Two kinds of key exist and must not be mixed up:
-
-* the **feed/component key** (this module): an Ed25519 key the owner keeps offline. It signs the update feed index and every
-  engine package manifest. Installed copies of Control carry the public half in ``update_keys.json`` and nothing else
-  can add to it except the explicit, documented override ``STRATA_UPDATE_TRUSTED_KEYS`` (a file of extra public keys;
-  the test suite and a local feed use it, and the CLI says so when it is in effect).
-* the **app updater key** (Tauri's minisign key): signs the desktop installer. ``minisign_verify`` below checks such a
-  signature so the Terminal can verify an app installer it downloads, the same way the Tauri updater does.
-
-A public key is ``{"key_id": "<16 hex>", "alg": "ed25519", "public": "<base64 of the 32 bytes>"}``. ``key_id`` is the first 8 bytes
-of SHA-256 of the public key, so a signature names the key that made it without anyone choosing the name.
-"""
+"""Verify local engine manifests with the bundled and explicitly configured public keys."""
 
 from __future__ import annotations
 
@@ -24,7 +6,6 @@ import base64
 import hashlib
 import json
 import os
-import secrets
 from pathlib import Path
 
 ALG = "ed25519"
@@ -92,12 +73,6 @@ def _equal(a, b) -> bool:
     return (a[0] * b[2] - b[0] * a[2]) % _P == 0 and (a[1] * b[2] - b[1] * a[2]) % _P == 0
 
 
-def _compress(point) -> bytes:
-    zi = _inv(point[2])
-    x, y = point[0] * zi % _P, point[1] * zi % _P
-    return int(y | ((x & 1) << 255)).to_bytes(32, "little")
-
-
 def _decompress(data: bytes):
     if len(data) != 32:
         return None
@@ -111,31 +86,6 @@ def _decompress(data: bytes):
 
 def _sha512(*parts: bytes) -> bytes:
     return hashlib.sha512(b"".join(parts)).digest()
-
-
-def _secret_expand(seed: bytes) -> tuple[int, bytes]:
-    if len(seed) != 32:
-        raise SignatureError("an Ed25519 seed is 32 bytes")
-    h = _sha512(seed)
-    a = int.from_bytes(h[:32], "little")
-    a &= (1 << 254) - 8
-    a |= 1 << 254
-    return a, h[32:]
-
-
-def public_from_seed(seed: bytes) -> bytes:
-    a, _ = _secret_expand(seed)
-    return _compress(_mul(a, _G))
-
-
-def sign_raw(seed: bytes, message: bytes) -> bytes:
-    a, prefix = _secret_expand(seed)
-    public = _compress(_mul(a, _G))
-    r = int.from_bytes(_sha512(prefix, message), "little") % _L
-    big_r = _compress(_mul(r, _G))
-    h = int.from_bytes(_sha512(big_r, public, message), "little") % _L
-    s = (r + h * a) % _L
-    return big_r + int(s).to_bytes(32, "little")
 
 
 def verify_raw(public: bytes, message: bytes, signature: bytes) -> bool:
@@ -157,18 +107,6 @@ def verify_raw(public: bytes, message: bytes, signature: bytes) -> bool:
 
 def key_id_of(public: bytes) -> str:
     return hashlib.sha256(public).digest()[:8].hex()
-
-
-def generate_key() -> dict:
-    """A new key pair as the dictionary `write_key_files` stores. The seed is the secret: it is never printed."""
-    seed = secrets.token_bytes(32)
-    public = public_from_seed(seed)
-    return {"alg": ALG, "key_id": key_id_of(public),
-            "public": base64.b64encode(public).decode("ascii"), "seed": base64.b64encode(seed).decode("ascii")}
-
-
-def public_part(key: dict) -> dict:
-    return {"alg": ALG, "key_id": key["key_id"], "public": key["public"]}
 
 
 def _b64(value, what: str, length: int) -> bytes:
@@ -216,21 +154,6 @@ def load_trusted_keys(extra: str | os.PathLike | None = None, *, environ=None) -
     return keys
 
 
-def extra_keys_in_effect(environ=None) -> bool:
-    environ = os.environ if environ is None else environ
-    return bool(environ.get(ENV_EXTRA_KEYS))
-
-
-# ---------------------------------------------------------------------------------------------- signing documents
-
-def sign_bytes(key: dict, payload: bytes) -> dict:
-    """``{"alg", "key_id", "value"}`` over exactly `payload`."""
-    seed = _b64(key.get("seed"), "the secret seed", 32)
-    if public_from_seed(seed) != base64.b64decode(key["public"]) or key_id_of(public_from_seed(seed)) != key["key_id"]:
-        raise SignatureError("the secret seed does not match the public key in the key file")
-    return {"alg": ALG, "key_id": key["key_id"], "value": base64.b64encode(sign_raw(seed, payload)).decode("ascii")}
-
-
 def verify_bytes(trusted: dict[str, bytes], payload: bytes, signature: dict) -> str:
     """The key_id that signed `payload`; raises SignatureError when the signature is missing, from an unknown key, or bad."""
     if not isinstance(signature, dict) or signature.get("alg") != ALG:
@@ -270,61 +193,3 @@ def ensure_component_verifier() -> bool:
         return False
     install_component_verifier(trusted)
     return True
-
-
-# ---------------------------------------------------------------------------------------------- minisign (Tauri updater)
-
-def minisign_public(text_or_b64: str) -> tuple[bytes, bytes]:
-    """(key id, public key) from a minisign public key: the Tauri ``pubkey`` value (base64 of the .pub file) or the file text."""
-    text = text_or_b64.strip()
-    if "untrusted comment" not in text:
-        try:
-            text = base64.b64decode(text, validate=True).decode("utf-8")
-        except (ValueError, UnicodeError):
-            raise SignatureError("the minisign public key is not valid") from None
-    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("untrusted comment")]
-    if not lines:
-        raise SignatureError("the minisign public key has no key line")
-    raw = _b64(lines[0].strip(), "the minisign public key", 42)
-    if raw[:2] != b"Ed":
-        raise SignatureError("the minisign public key is not an Ed25519 key")
-    return raw[2:10], raw[10:42]
-
-
-def minisign_verify(public_text: str, signature_text: str, data_chunks) -> None:
-    """Check a minisign signature (the Tauri updater's format) over `data_chunks` (an iterable of bytes).
-
-    Legacy ``Ed`` signs the data itself, ``ED`` signs its BLAKE2b-512 digest (what Tauri produces); both are accepted.
-    The signature can be the Tauri updater JSON value (base64 of the .sig file) or the file text."""
-    key_id, public = minisign_public(public_text)
-    text = signature_text.strip()
-    if "untrusted comment" not in text:
-        try:
-            text = base64.b64decode(text, validate=True).decode("utf-8")
-        except (ValueError, UnicodeError):
-            raise SignatureError("the app signature is not valid base64") from None
-    lines = [line for line in text.splitlines() if line.strip()]
-    body = [line for line in lines if not line.startswith(("untrusted comment", "trusted comment"))]
-    if not body:
-        raise SignatureError("the app signature has no signature line")
-    raw = _b64(body[0].strip(), "the app signature", 74)
-    algorithm, signer, signature = raw[:2], raw[2:10], raw[10:74]
-    if signer != key_id:
-        raise SignatureError("the app signature was made by a different key than the one this build trusts")
-    if algorithm == b"ED":
-        digest = hashlib.blake2b(digest_size=64)
-        for chunk in data_chunks:
-            digest.update(chunk)
-        message = digest.digest()
-    elif algorithm == b"Ed":
-        message = b"".join(data_chunks)
-    else:
-        raise SignatureError("the app signature uses an unknown algorithm")
-    if not verify_raw(public, message, signature):
-        raise SignatureError("the app installer does not match its signature")
-    # the global signature covers the trusted comment: it is checked when present so a tampered comment is refused too
-    comment = next((line[len("trusted comment: "):] for line in lines if line.startswith("trusted comment: ")), None)
-    if comment is not None and len(body) > 1:
-        global_sig = _b64(body[1].strip(), "the app signature's global part", 64)
-        if not verify_raw(public, signature + comment.encode("utf-8"), global_sig):
-            raise SignatureError("the app signature's comment was changed")

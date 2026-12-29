@@ -1,4 +1,4 @@
-"""Bounded, read-only transport and normalization for Strata telemetry."""
+"""Bounded, read-only transport and normalization for One Stratosphere telemetry."""
 
 from __future__ import annotations
 
@@ -43,16 +43,41 @@ class ClientError(Exception):
 
 
 def this_computer(host: str) -> bool:
-    """Loopback, or one of this computer's own addresses: a server started with "One address only" (#5917, strata launch --listen) listens on
-    that address alone, so the monitor reaches it there, over plain HTTP like loopback and never through a proxy."""
+    """Allow direct HTTP only for loopback and addresses assigned to this host."""
     host = (host or "").strip("[]").lower()
     if host in ("localhost", "127.0.0.1", "::1"):
         return True
     try:
-        from strata_cli.launch import access
-        return host in {a.lower() for a in access.local_addresses()}
-    except Exception:                                        # noqa: BLE001 - not known: treated as another computer
+        import psutil
+        for addresses in psutil.net_if_addrs().values():
+            for entry in addresses:
+                if entry.family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                address = entry.address.split("%", 1)[0].lower()
+                if address.startswith(("127.", "169.254.", "0.", "fe80:")) or address in ("::1", "::"):
+                    continue
+                if address == host:
+                    return True
+    except Exception:
+        pass
+    # Without interface information, a UDP socket can still identify the
+    # default local IPv4 address without sending a packet.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(("10.255.255.255", 1))
+            address = sock.getsockname()[0]
+        return address == host and _is_private(address)
+    except OSError:
         return False
+
+
+def _is_private(address: str) -> bool:
+    try:
+        a, b = (int(x) for x in address.split(".")[:2])
+    except ValueError:
+        return False
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or (a == 100 and 64 <= b <= 127)
 
 
 def server_url(raw: str) -> str:
@@ -114,7 +139,7 @@ class Endpoint:
     def get(self, path: str) -> dict[str, Any]:
         if path not in ("/v1/telemetry", "/v1/status", "/metrics", "/health"):
             raise ValueError("endpoint is not part of the read-only telemetry contract")
-        headers = {"Accept": "application/json", "User-Agent": "Strata-Terminal/0.1"}
+        headers = {"Accept": "application/json", "User-Agent": "One-Stratosphere/0.1"}
         if self.credential:
             headers["Authorization"] = "Bearer " + self.credential
         req = urllib.request.Request(self.base_url + path, headers=headers)
@@ -136,7 +161,7 @@ class Endpoint:
                                   http_status=e.code) from e
             raise ClientError(f"telemetry request failed: HTTP {e.code}", http_status=e.code) from e
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
-            raise ClientError(f"cannot reach Strata server: {type(e).__name__}") from e
+            raise ClientError(f"cannot reach One Stratosphere: {type(e).__name__}") from e
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError, RecursionError) as e:

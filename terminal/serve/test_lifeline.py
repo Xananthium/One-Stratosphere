@@ -161,12 +161,14 @@ class Lifeline(unittest.TestCase):
     def test_the_child_is_recorded_while_it_runs_and_forgotten_after(self):
         from strata_control import procs
         proc, info = self.launch("sleep")
-        base = Path(self.temp.name) / "Strata" / "procs" if not POSIX else Path(self.temp.name) / "strata" / "procs"
+        root = Path(self.temp.name)
+        base = root / ("one-stratosphere" if POSIX else "One Stratosphere") / "procs"
         record = base / f"{info['child']}.json"
         deadline = time.monotonic() + 5
         while not record.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         data = json.loads(record.read_text(encoding="utf-8"))
+        self.assertFalse((root / ("strata" if POSIX else "Strata") / "procs" / record.name).exists())
         self.assertEqual((data["pid"], data["role"], data["parent"]["pid"]), (info["child"], "engine", info["server"]))
         self.assertEqual(data["token"], procs.start_token(info["child"]))
         self.hard_kill(proc)

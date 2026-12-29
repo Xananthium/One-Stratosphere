@@ -248,7 +248,6 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     allowed_hosts_of,
     anthropic_error_type,
     api_key_of,
-    apply_saved_tuning,
     arm_faulthandler,
     asks_greedy,
     check_request_sampling,
@@ -3574,7 +3573,7 @@ class StrataEngine:
             try:
                 self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise EngineStuck("One Stratosphere is releasing GPU and host memory. Retry after the engine exits.") from None
+                raise EngineStuck("One Stratosphere is still releasing GPU and host memory. Retry after the engine exits.") from None
         except OSError:
             pass
         finally:
@@ -9017,7 +9016,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
         return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
     if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
         return False
-    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    return vision_reader.supports_cpu(name)
 
 
 def apply_vision_defaults(cfg: dict) -> dict:
@@ -9045,22 +9044,10 @@ def apply_vision_defaults(cfg: dict) -> dict:
 
 
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
-    """Serve until stopped. For as long as it runs this server holds the shared activity lease of the runtime folder (the same one `strata serve` and
-    a runtime host take), so `strata update` and a calibration run see an engine that was started by running this file directly - the desktop app's
-    source install does - and wait for it or refuse, instead of test-starting a second copy of the model beside it (#4463). A lease that cannot be
-    taken (an exclusive holder, a runtime folder that is not usable) never stops the server.
-
-    Its console output goes through a bounded queue (serve/nonblocking_out.py, #4479 / #2481): a console that stops taking output must not hold a
-    request's turn, a cancel or an admission.  STRATA_BLOCKING_CONSOLE=1 turns it off (testers)."""
+    """Run the server with bounded console output so a slow terminal cannot stall requests."""
     quiet_crash_env()                                  # every child inherits it: no gdb on a user's machine (strata_control/childenv.py)
     limit_own_arenas()                                 # a server started by hand: glibc arenas capped as the managed one is (childenv.arena_env)
     arm_faulthandler()                                 # #5787: a native death names its Python line in this server's own output
-    lease = None
-    try:
-        from strata_control import runtime as _runtime
-        lease = _runtime.acquire_activity_lease(shared=True)
-    except Exception:                                  # noqa: BLE001 - serving never depends on the lease
-        lease = None
     last_run = lastrun.begin(os.environ.get("STRATA_RUNTIME_PROFILE")) if lastrun.wants(argv) else None   # P4b: says what happened to the last run, if it did not end normally
     try:
         if os.environ.get("STRATA_BLOCKING_CONSOLE") == "1":
@@ -9070,11 +9057,6 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             return _main(argv, lifecycle_event=lifecycle_event, interrupt_exit_code=interrupt_exit_code)
     finally:
         lastrun.end(last_run)
-        if lease is not None:
-            try:
-                os.close(lease)
-            except OSError:
-                pass
 
 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
@@ -9095,83 +9077,55 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # A closed event consumer must not strand the owned engine or API.
             event_sink = None
 
-    ap = argparse.ArgumentParser(prog="one-stratosphere serve", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="one-stratosphere serve", usage="%(prog)s [options]", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    ap.add_argument("--config", metavar="FILE", help="use a prepared profile (default models/iq3_s/server.json)")
+    ap.add_argument("--host", help="listen address (default 127.0.0.1). Set an API key before sharing on a network")
+    ap.add_argument("--port", type=int, help="listen port (default 8095 unless set in the profile)")
+    ap.add_argument("--gpu", metavar="IDS", help="GPU number or comma-separated list for a layer split, such as 0,1,2")
+    ap.add_argument("--open", action="store_true", help="open chat in a browser when ready")
+    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""), metavar="KEY",
+                    help="require an API key. Separate multiple keys with commas")
+    ap.add_argument("--offline", action="store_true", help="block remote image downloads and MCP tool processes")
+    ap.add_argument("--mcp-config", metavar="FILE", help="load MCP servers for chat from a JSON file")
+
+    requests = ap.add_argument_group("Concurrent requests")
+    requests.add_argument("--parallel", type=int, action="append", metavar="N", help="request N simultaneous model slots")
+    requests.add_argument("--batch-groups", action="append", metavar="auto|N",
+                          help="use auto or a divisor of the slot count. Multiple groups need a layer split")
+    requests.add_argument("--max-queue", type=int, metavar="N", help="allow up to N waiting requests (0 rejects overflow)")
+    requests.add_argument("--queue-timeout", type=float, metavar="SECONDS",
+                          help="limit the wait for a slot to 0.1–600 seconds. Requires --max-queue")
+    fit = requests.add_mutually_exclusive_group()
+    fit.add_argument("--fit-max-tokens", action="store_true", default=None, help="limit answers to the remaining context (default)")
+    fit.add_argument("--no-fit-max-tokens", action="store_false", dest="fit_max_tokens", help="reject requests that exceed the context budget")
+    requests.add_argument("--replicas", type=int, metavar="N", help="run one engine per group of GPUs across N equal groups")
+    requests.add_argument("--split-serve", metavar="PREFILL,DECODE", help="use separate GPUs for prompt reading and generation")
+
+    loading = ap.add_argument_group("Model loading and shutdown")
+    loading.add_argument("--lazy", action="store_true", help="load the model on the first request")
+    loading.add_argument("--idle-unload", type=float, metavar="SECONDS", help="free model memory after this long without requests")
+    loading.add_argument("--min-free-vram-mib", type=int, metavar="MIB", help="require this much free VRAM before reloading")
+    loading.add_argument("--before-load", metavar="COMMAND", help="run a command before reloading the model")
+    loading.add_argument("--shutdown-timeout", type=float, metavar="SECONDS",
+                         help="allow 0–300 seconds for active requests to finish at shutdown")
+
+    monitoring = ap.add_argument_group("Monitoring and state")
+    monitoring.add_argument("--api-monitor", action="store_true",
+                            help="enable /api-monitor and keep the last 100 requests and responses in memory")
+    monitoring.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction,
+                            help="sample decode batches for /v1/telemetry")
+    monitoring.add_argument("--ready-file", metavar="FILE", help="write a JSON record when the API is listening")
+    monitoring.add_argument("--slot-save-path", metavar="DIR", help="allow saving and restoring a single slot in this directory")
+
+    # Direct server tests, managed launches and compatibility with older configs.
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock", help=argparse.SUPPRESS)
-    ap.add_argument("--config", help="server.json created by one-stratosphere prepare")
-    ap.add_argument("--host", default=None,
-                    help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
-                         "on your network, :: = all IPv6 interfaces (set an API key); also \"host\" in the config")
-    ap.add_argument("--script-cycle", action="store_true",
-                    help="with --script given more than once: repeat the scripts by position instead of advancing "
-                         "to the last one and staying there, so extra requests a harness makes (a session title, "
-                         "a re-ask after a tool result) cannot shift the sequence")
-    ap.add_argument("--script-delay", type=float, default=0.0,
-                    help="seconds to wait between the mock engine's tokens, so a turn stays live long enough for a "
-                         "client to cancel it; the mock honours cancellation between tokens")
-    ap.add_argument("--script", action="append",
-                    help="the mock engine's answer (default: a short greeting); given more than once, requests get "
-                         "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int)
-    ap.add_argument("--ready-file", help="write a JSON instance record once the API is bound and model state is known")
+    ap.add_argument("--script-cycle", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--script-delay", type=float, default=0.0, help=argparse.SUPPRESS)
+    ap.add_argument("--script", action="append", help=argparse.SUPPRESS)
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
-    ap.add_argument("--shutdown-timeout", type=float, default=None,
-                    help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
-    ap.add_argument("--parallel", type=int, action="append",
-                    help="request this many simultaneous engine slots without changing the saved config")
-    ap.add_argument("--batch-groups", action="append",
-                    help="use auto or a divisor of the slot count. Multiple groups need a layer split")
-    ap.add_argument("--max-queue", type=int, default=None,
-                    help="maximum inference calls waiting beyond effective engine slots; 0 refuses overload")
-    ap.add_argument("--queue-timeout", type=float, default=None,
-                    help="maximum seconds waiting for the first engine turn (0.1..600; off by default)")
-    ap.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
-                    help="opt in to low-rate engine decode-window samples for /v1/telemetry")
-    ap.add_argument("--offline", action="store_true",
-                    help="do not fetch remote image URLs or start MCP/tool subprocesses")
-    ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
-                                  "(\"0,2\"; also \"gpu\" in the config)")
-    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
-                    help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
-    ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
-    ap.add_argument("--fit-max-tokens", action="store_true",
-                    help="clamp max_tokens to the remaining context instead of rejecting the request "
-                         "(the default; kept so older scripts keep working)")
-    ap.add_argument("--no-fit-max-tokens", action="store_true",
-                    help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
-                         "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
-                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
-                         "Several keys: separate them with commas (key1,key2), as llama.cpp does")
-    ap.add_argument("--no-api-key", action="store_true",
-                    help="serve on the network without an API key (anyone who can reach the port can use the model; "
-                         "also \"api_key\": \"none\" in the config). Warns once, never refuses")
-    ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
-                                         "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
-                                         "the config)")
-    ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
-    ap.add_argument("--api-monitor", action="store_true",
-                    help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
-                         "memory (also \"api_monitor\": true in the config; off by default)")
-    ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
-                    help="unload the model after this many seconds without requests, so other programs (games, other "
-                         "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
-                         "in the config; default: never)")
-    ap.add_argument("--min-free-vram-mib", type=int, default=None,
-                    help="load an unloaded model only when this much VRAM is free, else answer 503 (also "
-                         "\"min_free_vram_mib\" in the config; default: always load)")
-    ap.add_argument("--before-load", help="a command run before the model is loaded again (e.g. to unload another "
-                                          "server's model; also \"before_load\" in the config, a string or a list)")
-    ap.add_argument("--slot-save-path", default=None, metavar="DIR",
-                    help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
-                         "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
-    ap.add_argument("--replicas", type=int, default=None, metavar="N",
-                    help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
-                         "each, requests spread over them (also \"replicas\" in the config: a number, or "
-                         "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
-    ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
-                    help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
-                         "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
-                         "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
+    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"), help=argparse.SUPPRESS)
+    ap.add_argument("--no-api-key", action="store_true", help=argparse.SUPPRESS)
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -9200,16 +9154,28 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error(str(exc))
     if a.shutdown_timeout is not None and not 0 <= a.shutdown_timeout <= 300:
         ap.error("--shutdown-timeout must be in 0..300 seconds")
-    config_bytes = Path(a.config).read_bytes() if a.config else b""
-    cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    config_bytes, cfg = b"", {}
+    if a.config is not None:
+        if not a.config:
+            ap.error("--config needs a path to server.json")
+        try:
+            config_bytes = Path(a.config).read_bytes()
+            cfg = json.loads(config_bytes.decode("utf-8-sig"))
+        except OSError as e:
+            ap.error(f"Cannot read {a.config!r} ({e.strerror}). Pass --config FILE for a readable server.json "
+                     "or create one with ./one-stratosphere prepare --model PATH --mtp PATH")
+        except UnicodeDecodeError:
+            ap.error(f"Save {a.config!r} as UTF-8 JSON or pass --config FILE for another server.json")
+        except json.JSONDecodeError as e:
+            ap.error(f"Invalid JSON in {a.config!r} at line {e.lineno}, column {e.colno}. {e.msg}")
+        if not isinstance(cfg, dict):
+            ap.error(f"{a.config!r} must contain a JSON object. Use the server.json from one-stratosphere prepare")
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata":
-        cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
@@ -9217,8 +9183,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("owned server needs a private launch attestation key")
         launch_attestation = launch_identity.attestation(bytes.fromhex(attestation_key),
                                                           config_bytes, launch_args)
-    if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
-        ap.error("batch_telemetry must be true or false")
+    for key in ("fit_max_tokens", "batch_telemetry"):
+        if key in cfg and type(cfg[key]) is not bool:
+            ap.error(f"{key} must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -9425,7 +9392,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+                  fit_max_tokens=cfg.get("fit_max_tokens", True) if a.fit_max_tokens is None else a.fit_max_tokens)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue

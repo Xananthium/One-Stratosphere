@@ -47,6 +47,11 @@ class OneProfile(unittest.TestCase):
             self.assertEqual(cfg["args"][cfg["args"].index(key) + 1], str(path))
         self.assertEqual(cfg["vision"]["model"], str(self.model))
         self.assertEqual(cfg["args"].count("--vision"), 1)
+        encoder = cfg["vision"]["exe"]
+        self.assertEqual(Path(encoder), ROOT / "build-vision/bin/one-vision")
+        cpu = server.vision_reader.cpu_fallback(cfg["vision"], same_program=True)
+        self.assertEqual(cpu, {**cfg["vision"], "gpu": False})
+        self.assertFalse(server.vision_on_demand_by_default(cfg))
 
     def test_preserve_local_config_and_choose_learned_profile(self):
         cfg = self.make()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -66,14 +67,66 @@ class ScriptMode(unittest.TestCase):
                 if p.stdout:
                     p.stdout.close()
 
-    def test_launcher_starts_the_server_from_another_directory(self):
-        launcher = SERVER.parents[2] / "one-stratosphere"
-        with tempfile.TemporaryDirectory() as d:
-            run = subprocess.run([sys.executable, str(launcher), "serve", "--help"], cwd=d, env=clean_env(),
-                                 capture_output=True, text=True, timeout=60)
+
+class PublicLauncher(unittest.TestCase):
+    def setUp(self):
+        # A clean installation with no user profile, even if this checkout already has models.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        root = self.home / "install"
+        root.mkdir()
+        self.launcher = shutil.copyfile(SERVER.parents[2] / "one-stratosphere", root / "one-stratosphere")
+        (root / "terminal").symlink_to(SERVER.parents[1], target_is_directory=True)
+
+    def launch(self, *args):
+        env = dict(clean_env(), HOME=str(self.home), XDG_STATE_HOME=str(self.home),
+                   STRATA_RUNTIME_DIR=str(self.home / "runtime"))
+        return subprocess.run([sys.executable, str(self.launcher), "serve", *args], cwd=self.home, env=env,
+                              capture_output=True, text=True, timeout=15)
+
+    def test_help_from_another_directory(self):
+        run = self.launch("--help")
         self.assertEqual(run.returncode, 0, run.stderr[-800:])
-        self.assertIn("one-stratosphere serve", run.stdout)
-        self.assertIn("--parallel", run.stdout)
+        self.assertFalse((self.home / "runtime").exists())
+        self.assertFalse((self.home / "one-stratosphere").exists())
+        for public in ("One Stratosphere", "one-stratosphere serve", "--parallel", "--batch-groups", "--config", "models/iq3_s/server.json"):
+            self.assertIn(public, run.stdout)
+        for internal in ("--engine", "--script", "--owner-fd", "mock", "Desktop", "Strata "):
+            self.assertNotIn(internal, run.stdout)
+
+    def test_conflicting_context_limits_fail_before_loading_a_profile(self):
+        run = self.launch("--fit-max-tokens", "--no-fit-max-tokens")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--fit-max-tokens", run.stderr)
+        self.assertIn("--no-fit-max-tokens", run.stderr)
+
+    def test_missing_default_points_to_prepare_and_config(self):
+        run = self.launch()
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("models/iq3_s/server.json", run.stderr)
+        self.assertIn("one-stratosphere prepare --model", run.stderr)
+        self.assertIn("--config FILE", run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
+    def test_custom_config_errors(self):
+        profile = self.home / "chosen.json"
+        for data, message in ((None, "Cannot read"), (b"\xff", "UTF-8"), (b"[]", "JSON object"), (b"{", "line 1, column 2")):
+            with self.subTest(message=message):
+                if data is not None:
+                    profile.write_bytes(data)
+                run = self.launch("--config=chosen.json")
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("chosen.json", run.stderr)
+                self.assertIn(message, run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertNotIn("[strata]", run.stderr)
+
+    def test_public_command_cannot_select_a_test_engine(self):
+        for args in (["--engine", "mock"], ["--engine=mock"], ["--engine", "other"]):
+            run = self.launch(*args)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("Remove --engine", run.stderr)
 
 
 if __name__ == "__main__":

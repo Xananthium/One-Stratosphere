@@ -1,12 +1,7 @@
-"""Which drafter a model uses to guess ahead: DFlash2, MTP or none. One place, read by the Terminal and the app.
+"""Choose one local drafter per run, respecting the profile's drafting mode.
 
-One drafter per run. The engine is started with the DFlash2 drafter or with the MTP layer, never with both (owner, 2026-11-02): the one that is not
-chosen is not loaded, so its graphics memory goes to the expert cache.
-
-The choice is the person's, and it is saved in the model's run config as ``"drafting"``: ``auto`` (the default), ``mtp``, ``dflash2`` or ``off``.
-``strata launch --drafting ...`` writes it, the app's Models screen writes it, and ``serve/server.py`` applies it at every start (like ``"mtp": false``,
-strata_control/draft_layer.py), so a setup run that rewrites the engine arguments cannot undo it. An older config that names both drafters (``--mtp`` and
-``--draft dflash2``) starts with the one chosen.
+The server applies auto, mtp, dflash2 or off at every start. When an older
+profile names both drafters, only the selected one consumes graphics memory.
 
   dflash2  ``--draft dflash2 --draft-model <pack> --draft-fallback none --mtp-draft-vocab <file> --spec 6 --draft-conf 0.35`` (``--spec 8`` on Strix Halo and on Blackwell cc 12.0 with >= 48 GB, whose conf is 0.55: window_for / big_blackwell) and no ``--mtp``: the DFlash2
            block drafter (incoai/Qwen3.8-Flash-Next-DFlash2, Q4_0 pack) for Qwen3.8-Flash-Next, Gyro and Unsloth's quantizations, with the window and confidence that measured best
@@ -224,33 +219,8 @@ def hardware_support(backend: str | None, archs: Any = None, model_name: str | N
 
 # --------------------------------------------------------------------------------------------------- the drafter file
 #
-# incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0), pinned to one revision. The safetensors file is 1.2 GB; tools/dflash2_pack.py --q4_0 turns it, on the
-# person's own computer, into the engine's runtime file (a Q4_0 pack, 522,458,112 bytes; the repository publishes only the bf16 file and we host nothing).
-# The sizes and hashes are the repository's own for that revision: a download is refused if either differs. The pack itself is checked too: the same
-# bytes come out on x86 Windows, x86 Linux and aarch64 Linux (numpy 2.3.3 and 2.5.3), so its size and SHA-256 are pinned and a pack that differs is deleted.
-# A Q8 pack (760,353,792 bytes) made by an earlier Strata keeps working and is never fetched again; Q4_0 and Q8 ran the same speed (-0.3%, RESULTS-DRAFT.md).
-
-REPO = "incoai/Qwen3.8-Flash-Next-DFlash2"
-REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
-LICENSE = "Apache-2.0"
-BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}/"
-
-
-HF_DEFAULT = "https://huggingface.co"
-
-
-def base_url(endpoint: str | None = None) -> str:
-    """BASE_URL on the host the Hugging Face endpoint variable names, read at each fetch as setup and huggingface_hub read it (#5083: a
-    mirror where the default host cannot be reached; the same rule as strata_control/pictures.py). The pinned revision and every file's
-    SHA-256 are the same whichever host serves them."""
-    base = (endpoint if endpoint is not None else (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT)
-    return f"{base}/{REPO}/resolve/{REVISION}/"
-FILES = (
-    ("config.json", 1236, "2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9"),
-    ("model.safetensors", 1206140008, "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f"),
-)
-DOWNLOAD_GB = 1.2            # what is fetched (the safetensors file)
-PACK_GB = 0.52               # what stays on disk (the source file is removed after packing)
+# Local packs for incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0).
+# Preserve the measured defaults and pack identities for existing profiles.
 PACK_NAME = "qwen3.8-flash-next-dflash2.q4_0.pack"
 PACK_BYTES = 522458112       # the Q4_0 pack tools/dflash2_pack.py --q4_0 makes from the pinned safetensors file, and its SHA-256
 PACK_SHA256 = "cda40d62d0eb8f37ed6e272142641a1d2f0de4a32f9e14d0416e7a71534849f1"
@@ -278,16 +248,6 @@ TUNED_BF16_NAME = "qwen3.8-flash-next-dflash2.strata1.q4_0-bf16sel.pack"
 TUNED_BF16_BYTES = 522458112
 TUNED_BF16_SHA256 = "34ca17fee701ff088b6069acc35a26661d237953f5d114be0a3f7dae3ec5cda9"
 TUNED_BF16_GB = 0.52
-#: Where it is hosted (owner 11-06, recommendation of the coordinator): a GitHub release asset of Niko1221/Strata, listed in the signed feed (strata-feed.json, feed key 5d1bc23a) as a
-#: `drafters` entry (packaging/feed_tool.py pack-drafter, build-feed --drafters), so the app gets the feed's signature, offline handling and updates the same way as engine packages.
-#: The entry's url is relative to the feed (flat release assets); the size and SHA-256 above are pinned in the code as well, so the feed can move the file but never swap its bytes.
-#: Written alternative, not implemented: a Hugging Face repository under the owner's account (a resolve address of the pinned commit), fetched with the
-#: same pins; it would need the one address below and loses the feed's signature.
-TUNED_FEED_MEMBER = "drafters"
-TUNED_BACKEND = "metal"                          # the engine family the feed entry must list
-TUNED_URL_ENV = "STRATA_DFLASH2_TUNED_URL"       # tests and mirrors: a direct address (https, file:) of the same pinned bytes, instead of the feed
-TUNED_LICENCE_FOLDER = "data/dflash2-tuned"        # LICENSE (Apache-2.0) and NOTICE.md, shipped in data/ with the draft vocabularies
-TUNED_BASE = "incoai/Qwen3.8-Flash-Next-DFlash2 revision a22a1744e85c17364dcc54a6a420af7135d4c7f6"
 LEGACY_PACK_NAME = "qwen3.8-flash-next-dflash2.q8.pack"      # what Strata 0.2.9 test builds packed: still used when it is the one on disk
 VRAM_GB = DRAFTER_GB["dflash2"]   # graphics memory with the MTP layer not loaded and the bf16-selector pack: 890 MiB (RESULTS-DF2MEM.md); vram_gb() has the true figure for this computer
 FOLDER = "dflash2"           # under the model data folder, next to ``mtp``
@@ -488,7 +448,7 @@ SLOT_BASE_MIB = 3800         # dense weights and the engine's fixed buffers beyo
 SLOT_RESERVE_MIB = 700       # the engine's default --vram-reserve-mib
 DEFAULT_CONTEXT = 131072     # --max-context when the arguments name none (the 128K default)
 
-#: model families (strata launch --family) the drafter was trained for and measured on: Qwen3.8-Flash-Next, its Gyro build and Unsloth's quantizations of the same weights
+#: model families the drafter was trained for and measured on: Qwen3.8-Flash-Next, its Gyro build and Unsloth's quantizations of the same weights
 #: (UD-IQ4_XS, UD-Q4_K_XL...; DFlash2 numbers measured on UD-Q4_K_XL on Strix, R9700 and M5 Max). Not Swift (UkisAI's fine-tune), Coder (ISTA-DASLab's coding version) or NVFP4:
 #: no DFlash2 acceptance numbers for them, they start the MTP.
 SUPPORTED_FAMILIES = ("qwen", "gyro", "unsloth")
@@ -583,32 +543,6 @@ def gguf_facts(path: Any) -> dict[str, Any] | None:
     except (struct.error, ValueError, OverflowError, MemoryError):        # a damaged header: no answer
         return None
     return facts if facts["arch"] else None
-
-
-#: The model_name setup writes for a set of each family (setup.py's family names): f"{name}-{model.lower()}". Coder, Swift and NVFP4 are left out on purpose (no DFlash2 numbers).
-_SET_NAME_PREFIX = {"qwen": "qwen3.8-flash-next", "unsloth": "qwen3.8-flash-next-unsloth", "gyro": "qwen3.8-flash-next-gyro"}
-_known_names: dict[tuple[str, int, int], str | None] = {}
-
-
-def known_name_of_file(args: list[Any]) -> str | None:
-    """The model_name setup would have written for the file in --native when its header is EXACTLY one set of data/gguf_fingerprints.json (strata_control/models.py known_set_by_header: tensor count,
-    payload bytes and expert formats over all shards; never the layout guess), so a renamed copy gets that set's table entry (tuned pack, confidence) as under its own name; None otherwise.
-    Read once per file, size and time (the tensor directory of every shard is read: about a second)."""
-    path = _flag_value(args, "--native")
-    if not path:
-        return None
-    try:
-        stat = Path(path).stat()
-        key = (str(path), stat.st_size, stat.st_mtime_ns)
-        if key not in _known_names:
-            from strata_control import models
-            found = models.known_set_by_header(path)
-            prefix = _SET_NAME_PREFIX.get(found.split("/", 1)[0]) if found else None
-            name = f"{prefix}-{found.split('/', 1)[1].lower()}" if prefix and found else None
-            _known_names[key] = name if name and supported_model(name) else None
-        return _known_names[key]
-    except Exception:                                  # noqa: BLE001 - not known is the general defaults
-        return None
 
 
 def pack_target(data_dir: str | Path | None = None) -> dict[str, Any]:
@@ -762,8 +696,7 @@ def uses_selector_q4(data_dir: str | Path | None, engine: str | os.PathLike[str]
 
 
 def engine_has_selector_q4() -> bool:
-    """Does the engine installed on this computer read the Q4_0-selector pack ("selector codebooks: Q4_0 rows": CUDA, HIP and Metal engines; not the SYCL one)? Setup, Load and
-    `strata drafting fetch` make that pack only then: where the engine cannot read it the 340 MB file would never be used. No engine installed yet: False (made at the next Load)."""
+    """Does the installed engine read the Q4_0-selector pack?"""
     return engine_reads_selector_q4(installed_engine_exe())
 
 
@@ -879,13 +812,8 @@ def config_mode(cfg: dict[str, Any]) -> str:
     return "off" if mode == "auto" and cfg.get("mtp") is False else mode
 
 
-#: Does the engine in this release run DFlash2 when it serves (the app and `strata launch`)? On this branch it does: `--draft dflash2` works with --serve for one
-#: card or a layer split over several cards, one request at a time (src/program/generate.cpp); --batch (several requests at once on one card) and --pipeline-windows cannot. A parked or
-#: edited conversation starts the drafter with an empty context (a log line; the answers are the same). Flip back to False to hide the choice again.
 ENGINE_SERVES_DFLASH2 = True
 
-#: Why another drafter (or none) runs when the one chosen cannot: a closed set of short reasons, each one is a sentence in the interface catalog in all
-#: nine languages (the line is "Drafting: MTP (<reason>)", apps/host/src/locales/df2-<lang>.json and en.json).
 DIDNT_FIT = "DFlash2 didn't fit"
 NOT_HERE = "DFlash2 isn't available in this mode"
 NOT_SUPPORTED = "DFlash2 is for Qwen3.8-Flash-Next only"
@@ -893,7 +821,6 @@ NOT_DOWNLOADED = "the DFlash2 drafter isn't downloaded yet"
 NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
-FETCH_HINT = "Run strata drafting fetch to get the DFlash2 drafter now."
 DIDNT_START = "DFlash2 didn't start"          # Auto picked DFlash2, the engine ended before it was ready, and the start was repeated once with the MTP (serve/server.py)
 NOT_SERVED = NOT_HERE
 SHORT_OF_VRAM = "the cards were short of memory"   # the engine ended before it was ready for lack of graphics memory: the start was repeated once with no drafter (serve/server.py), never with the MTP
@@ -1583,8 +1510,7 @@ def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None
 
 def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
                 backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
-    """Would this choice use DFlash2 with the tuned drafter (this set has an entry in SET_DEFAULTS) and is that file not here yet? (Setup, Load and `strata drafting fetch`
-    fetch it, once; offline they skip it and the stock pack or the MTP runs.)"""
+    """Would this choice use a tuned draft pack that is currently missing?"""
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) and bool(data_dir) and not tuned_ok(data_dir, tuned_variant(backend, model_name)))
 
@@ -1682,10 +1608,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):
-        # the name is not one setup writes: what the FILE is decides (a renamed Flash-Next file, a hand-written config, a feed model under its own name); Coder, NVFP4 and Swift stay out by name
+        # A renamed compatible file can still use the generic draft settings.
         fit = file_fit(args, data_dir) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
-            name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
+            name = FILE_FITS_AS
     if not supported_model(name, family, named=mode == "dflash2"):     # Swift, NVFP4, Qwen3.6 and Coder under Auto keep their own draft layers
         if mode in ("mtp", "dflash2") or fit == "family":
             cfg["args"] = strip_draft_flags(args)
@@ -1763,28 +1689,14 @@ def fallback_note(log_text: str) -> str:
     return mtp_line(reason)
 
 
-#: A load that is not the person's own asks the signed feed for the tuned drafter at most this often when the answer was "nothing" (strata_control/drafting_fetch.py keeps the mark).
-RETRY_AFTER_S = 12 * 3600
-MISS_MARK = ".tuned-feed-miss"
-
-
-def recent_miss(data_dir: str | Path) -> bool:
-    """Did the feed have nothing for the tuned drafter within the last RETRY_AFTER_S seconds (the mark `drafting_fetch` leaves)?"""
-    try:
-        return time.time() - (Path(data_dir) / FOLDER / MISS_MARK).stat().st_mtime < RETRY_AFTER_S
-    except OSError:
-        return False
-
-
 def fetch_hint(decision: Decision, *, model_name: str | None, backend: str | None, archs: Any = None, data_dir: str | Path | None, args: list[Any] | None = None,
                vram_mib: float | None = None) -> str:
-    """The line after "Drafting: off (no drafter is downloaded yet)": only when the choice is DFlash2 or Auto on a set with a tuned drafter and a load has just
-    found the feed empty (a recent miss mark), so the person knows `strata drafting fetch` asks again now. "" in every other case."""
+    """Point compatible profiles to the local pack directory when no drafter is available."""
     if decision.drafter != "off" or decision.note != NONE_HERE or normalize(decision.asked) not in ("auto", "dflash2") or not data_dir:
         return ""
-    if not tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) or not recent_miss(data_dir):
+    if not tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib):
         return ""
-    return FETCH_HINT
+    return f"To use DFlash2, place a compatible drafter pack in {Path(data_dir) / FOLDER}."
 
 
 def summary_line(decision: Decision, engine_note: str = "") -> str:

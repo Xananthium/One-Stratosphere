@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         else if (a == "--experts") experts = std::atoi(val());
         else if (a == "--tpr") threads_per_row = std::atoi(val());
         else {
-            std::fprintf(stderr, "usage: strata-overlap --file experts.bin [--experts N] [--tpr N]\n");
+            std::fprintf(stderr, "usage: one-overlap --file experts.bin [--experts N] [--tpr N]\n");
             return 2;
         }
     }

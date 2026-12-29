@@ -320,6 +320,7 @@ class OnDemandByDefault(unittest.TestCase):
         for system, machine in (("linux", "x86_64"), ("linux", "AMD64"), ("win32", "AMD64"), ("win32", "ARM64")):    # a PC, and Windows on Arm (not this rule)
             with self.subTest(system=system, machine=machine), mock.patch("platform.machine", return_value=machine), mock.patch.object(sys, "platform", system):
                 self.assertTrue(f(self.cfg()))
+                self.assertTrue(f(self.cfg(vision={"exe": "/build-vision/bin/one-vision"})))
         with mock.patch("platform.machine", return_value="arm64"), mock.patch.object(sys, "platform", "darwin"):
             self.assertFalse(f(self.cfg()))                                                # a Mac was never on demand
 

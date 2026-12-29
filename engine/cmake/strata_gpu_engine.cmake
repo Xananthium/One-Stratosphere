@@ -24,6 +24,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-device PRIVATE strata_core)
 
   add_executable(strata-load src/core/load_main.cpp)
+  set_target_properties(strata-load PROPERTIES OUTPUT_NAME one-load)
   target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
 
   if(STRATA_BUILD_TESTS)
@@ -33,10 +34,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(strata-concurrent src/core/concurrent_main.cpp)
+  set_target_properties(strata-concurrent PROPERTIES OUTPUT_NAME one-bandwidth)
   target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata-overlap src/core/overlap_main.cpp)
+  set_target_properties(strata-overlap PROPERTIES OUTPUT_NAME one-overlap)
   # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
   target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})

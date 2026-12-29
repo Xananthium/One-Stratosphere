@@ -1,39 +1,8 @@
-"""Finding the engine package for this machine in a local component folder. There is no download path.
+"""Resolve and verify local engine packages for existing component references.
 
-The engine (the C++ `strata` binary and its GPU runtime libraries) is a separate, independently versioned
-component. The desktop app and the terminal start whatever is installed in the component folder; nothing here, and
-nothing on the start path, fetches an engine. A missing or unusable engine is a typed error that says what to do
-(`EngineMissing`, exit code 5, the same family as `acquisition.AcquisitionRefused`) and never an attempt to get one.
-
-Layout (``components_dir()``)::
-
-    <components>/engine/<version>-<platform>-<backend>/
-        engine-component.json        the manifest (below)
-        strata.exe | strata          the entrypoint (path from the manifest)
-        *.dll | *.so                 the GPU runtime libraries, hashed in the manifest too
-        BUILD.json                   optional, the engine's own build record
-
-Manifest (``engine-component.json``, schema 2; schema 1 packages still load). packaging/README.md has the full table::
-
-    {"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.45",
-     "platform": "linux-x86_64", "backend": "cuda", "archs": ["sm_86", "compute_89"],
-     "min_driver": {"nvidia": "580.65"}, "build_id": "be885026f9-cuda13.0", "min_runtime": "0.1.45",
-     "entrypoint": "strata", "files": [{"path": "strata", "sha256": "...", "bytes": 1}, ...],
-     "signature": null}                      # S6 fills it; verify_signature() is the hook
-
-Checks, in order, and each one names what failed:
-
-* the manifest parses strictly; file paths are relative, plain, and stay inside the component folder;
-* the platform and backend are combinations the project commits to (`components.BACKEND_MATRIX`);
-* the backend is the one this machine's GPU needs (detected, or asked for);
-* the signature (none yet; a verifier registered by S6 is called, and `STRATA_REQUIRE_SIGNED_COMPONENTS=1` refuses
-  an unsigned or unverifiable package);
-* every listed file exists with the listed size, and every file's SHA-256 matches (`verify(full=True)`, which is what
-  a start does; the quick listing/status path hashes only the entrypoint);
-* the runtime that is asking is new enough for `min_runtime`, and the GPU driver (when it can be read) for
-  `min_driver`. A package that fails an integrity check is `EngineIntegrityError`: nothing is started.
-
-Nothing here imports anything outside the standard library and `strata_control`.
+Each package under <components>/engine/ has an engine-component.json manifest.
+The server checks platform, GPU, runtime and driver compatibility, then verifies
+the signature policy and file hashes before starting the selected executable.
 """
 
 from __future__ import annotations
@@ -49,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from strata_control import acquisition, longpath
+from strata_control import longpath
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -59,15 +28,13 @@ COMPONENT_ID = "strata-engine"
 ENV_DIR = "STRATA_COMPONENTS_DIR"
 ENV_BACKEND = "STRATA_ENGINE_BACKEND"
 ENV_REQUIRE_SIGNED = "STRATA_REQUIRE_SIGNED_COMPONENTS"
-#: The updater's state (``strata update``, ``strata components rollback``) lives in the component folder; the only member the
-#: start path reads is ``engine.pinned``: the folder a manual rollback chose, which wins over a newer installed package.
+# Respect an existing local package pin when resolving component references.
 UPDATE_STATE = Path(".updates") / "state.json"
 
-#: the version of the control/runtime that is asking; the app reads it from VERSION when it has one.
 RUNTIME_VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
 
 
-class EngineMissing(acquisition.AcquisitionRefused):
+class EngineMissing(RuntimeError):
     """No usable engine component for this machine. Nothing was fetched and nothing will be."""
 
     code = "engine_component_missing"
@@ -79,13 +46,15 @@ class EngineMissing(acquisition.AcquisitionRefused):
         self.problems = problems or []
         self.plain_notice = notice
         where = f" in {root}" if root else ""
-        RuntimeError.__init__(
-            self,
-            (f"{notice} (" if notice else "") + f"No engine for this PC was found{where}: {reason}" + (")" if notice else "") + ". The app never downloads an engine while it "
-            f"starts or serves. Download the engine for your GPU with Update engine in the app's Settings, or with "
-            f"`strata update` (or `strata install`) in the Terminal, or copy an engine package into the component folder.")
+        detail = f"No compatible engine{where}: {reason}."
+        if notice:
+            detail = f"{notice} {detail}"
+        super().__init__(
+            f"{detail} Provide a compatible local package or run `./one-stratosphere build` "
+            "and set `exe` in your config to the absolute path of build/one-engine."
+        )
         self.what = "the engine component"
-        self.command = "strata install"
+        self.command = None
 
 
 class EngineIntegrityError(EngineMissing):
@@ -100,11 +69,10 @@ class EngineIntegrityError(EngineMissing):
         self.problems = problems or []
         RuntimeError.__init__(
             self,
-            f"The engine package failed its integrity check, so it was not started: {reason}. Repair or reinstall "
-            f"the engine component with Update engine in the app's Settings or `strata update` in the Terminal "
-            f"(`strata install` also works); the app never downloads one while it runs.")
+            f"Engine integrity check failed: {reason}. Replace the damaged local package before starting the server."
+        )
         self.what = "the engine component"
-        self.command = "strata install"
+        self.command = None
 
 
 class ComponentProblem(ValueError):
@@ -133,7 +101,7 @@ class EngineComponent:
     signature: dict | None = None                         # S6: {"alg", "key_id", "value"} over signing_payload()
     raw: dict = field(default_factory=dict, repr=False)   # the manifest as read, for the signature check
     shape: str = ""                                       # the engine of one model shape (strata_control/shape_engine.py): its compiled geometry's name; "" for the Strata engine
-    local: bool = False                                   # (#5114) built on this computer and added with `strata components add-build`: unsigned, used only when chosen
+    local: bool = False  # Only use a local build if explicitly pinned.
 
     @property
     def exe(self) -> Path:
@@ -177,7 +145,7 @@ def package_lib_dirs(folder) -> list[str]:
 # ----------------------------------------------------------------------------------------------- where
 
 def components_dir(environ=None, *, windows: bool | None = None, home: Path | None = None) -> Path:
-    """The per-user component folder. ``STRATA_COMPONENTS_DIR`` wins (the app and the tests set it)."""
+    """The per-user component folder. ``STRATA_COMPONENTS_DIR`` takes precedence."""
     environ = os.environ if environ is None else environ
     explicit = environ.get(ENV_DIR)
     if explicit:
@@ -191,50 +159,6 @@ def components_dir(environ=None, *, windows: bool | None = None, home: Path | No
 
 def engine_dir(root: Path | None = None) -> Path:
     return (root or components_dir()) / "engine"
-
-
-def newest_installed_version(root: Path | None = None) -> str | None:
-    """The highest engine version in the component folder, or None. A quick scan; nothing is hashed."""
-    try:
-        found, _ = scan(root)
-    except Exception:                                   # noqa: BLE001 - informational only
-        return None
-    return max((item.version for item in found), key=_version_key, default=None)
-
-
-def cached_notice(root: Path | None = None) -> str | None:
-    """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
-    touches the network, so showing it at a start does not break the rule that only an update step downloads.
-
-    The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
-    recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
-    offers = cached_offers(root)
-    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
-    return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
-
-
-def cached_offers(root: Path | None = None) -> dict:
-    """What the last explicit check found newer, as {"engine": version|None, "app": version|None}; local reads only (the cached
-    check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
-    and a package that is not newer than the installed one is never offered."""
-    base = root or components_dir()
-    none = {"engine": None, "app": None}
-    try:
-        last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
-    except (OSError, ValueError, AttributeError):
-        return none
-    if not isinstance(last, dict):
-        return none
-    control = runtime_version()
-    if "control" in last and last["control"] != control:
-        return none
-    engine, app = last.get("engine"), last.get("app")
-    installed = newest_installed_version(base)
-    if "engine_installed" in last and last["engine_installed"] != installed:
-        engine = None
-    if engine and installed and _version_key(str(engine)) <= _version_key(installed):
-        engine = None
-    return {"engine": engine or None, "app": app or None}
 
 
 def previous_folder(root: Path | None = None) -> str | None:
@@ -475,9 +399,7 @@ def runtime_version() -> str | None:
 # ----------------------------------------------------------------------------------------------- the GPU
 
 def split_backend(value) -> tuple[str, str]:
-    """(backend, variant) for a name the person typed: "hip-rdna2" is the hip family and its rdna2 package (the way the feed labels an AMD
-    package, #4013), "hip" is the family alone, a make's own name is its family ("amd" -> hip, "nvidia" -> cuda, "intel" -> sycl: the words
-    `strata launch --backend` takes, so `strata update --backend amd` means the same), any other name is returned as it is with no variant."""
+    """Normalize vendor aliases and split a HIP package variant such as hip-rdna2."""
     name = str(value or "").strip().lower()
     if name not in BACKEND_MATRIX and name.startswith("hip-") and len(name) > 4:
         return "hip", name[4:]
@@ -487,57 +409,16 @@ def split_backend(value) -> tuple[str, str]:
 
 
 BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl"}
-SAVED_KEY = "engine_backend"
-
-
-def clean_backend_name(value) -> str:
-    """What the person typed for --backend, as an engine family name: 'intel' -> 'sycl', 'NVIDIA' -> 'cuda'; '' when it names none."""
-    name = str(value or "").strip().lower()
-    name = BACKEND_ALIASES.get(name, name)
-    return name if name in ("cuda", "hip", "sycl") else ""
-
-
-def saved_backend(environ=None) -> str | None:
-    """The engine family the person chose with `strata launch --backend` (kept in the settings file), or None. It is ignored when this PC
-    has no card of that make (the choice was made on other hardware): the PC's own detection then decides again."""
-    try:
-        from strata_control import discovery
-        value = clean_backend_name(discovery._read_json(discovery.own_settings_file(environ)).get(SAVED_KEY))        # noqa: SLF001
-    except Exception:                                    # noqa: BLE001 - a settings file that cannot be read is no choice
-        return None
-    if not value:
-        return None
-    here = gpu_makes_present()
-    return value if (not here or value in here) else None
-
-
-def save_backend(value, environ=None) -> Path | None:
-    """Keep (or, with a falsy value, forget) the person's engine family choice in the settings file, leaving every other key as it is."""
-    from strata_control import discovery
-    path = discovery.own_settings_file(environ)
-    data = discovery._read_json(path)                    # noqa: SLF001
-    name = clean_backend_name(value)
-    if name:
-        data[SAVED_KEY] = name
-    else:
-        data.pop(SAVED_KEY, None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    return path
 
 
 def detect_backend(environ=None) -> tuple[str | None, str]:
-    """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
-    already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    """Use STRATA_ENGINE_BACKEND when set, otherwise probe the local hardware."""
     environ = os.environ if environ is None else environ
     forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
     if forced:
         if forced not in BACKEND_MATRIX:
             raise ComponentProblem(f"{ENV_BACKEND}={forced!r} is not one of {', '.join(sorted(BACKEND_MATRIX))}")
         return forced, "environment"
-    chosen = saved_backend(environ)
-    if chosen:
-        return chosen, "saved choice"
     if host_platform().startswith("macos"):
         return "metal", "platform"
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
@@ -630,7 +511,7 @@ def wsl_amd_note(backend: str | None, dev_root: str = "/dev", wsl: bool | None =
     if not wsl or not Path(dev_root, "dxg").exists() or Path(dev_root, "kfd").exists():
         return None
     return ("The AMD engines do not run under WSL yet: the driver layer WSL uses for the card never finishes a GPU command, so the engine "
-            "would hang at its first step. Use the Strata app or Terminal for Windows, which run the AMD engine directly.")
+            "would hang at its first step. Run the AMD engine directly on Windows.")
 
 
 #: The most own memory an integrated GPU reports: its BIOS carve-out (a Raphael iGPU reported 512 MiB, #4971). A card below this is not the one this
@@ -731,8 +612,7 @@ CIM_CACHE_SECONDS = 120.0        # one answer (a failed or timed-out one too) se
 
 
 def _windows_adapters_cim() -> list[dict]:
-    """The CIM query below, asked once per process and 2 minutes: one `strata launch --plan` asked it 18 times (17 s on a healthy PC) and, with the WMI
-    service stuck, 18 times its 15 s timeout, far beyond the 60 s the app waits for Control (#4975). The adapters do not change inside a command."""
+    """Cache the Windows display adapter query to avoid repeated WMI timeouts."""
     if os.name != "nt":
         return []
     now = time.monotonic()
@@ -930,8 +810,7 @@ SMI_CACHE_SECONDS = 30.0         # a card's capability and the driver version do
 
 
 def _smi_query(field_name: str) -> list[str]:
-    """nvidia-smi for one field, asked once per process and 30 s: one `strata launch --plan` on Windows with an engine installed started it 19 times (10 for the
-    compute capability, 9 for the driver version), and a stuck driver would have cost its 8 s timeout each time. A failed answer is kept for the same time."""
+    """Cache each nvidia-smi field for 30 seconds, including failed queries."""
     now = time.monotonic()
     hit = _SMI_CACHE.get(field_name)
     if hit is not None and now - hit[0] < SMI_CACHE_SECONDS:
@@ -1022,8 +901,8 @@ def driver_notice(have: str | None, need: str) -> str:
     major = str(need).split(".")[0]
     how = ("download it from nvidia.com/drivers" if os.name == "nt" else
            "on Ubuntu open Software & Updates > Additional Drivers, or run: sudo ubuntu-drivers install")
-    return (f"Your NVIDIA graphics driver ({have}) is too old for Strata. Install driver {major} or newer ({how}), "
-            "restart the computer and open Strata again.")
+    return (f"Your NVIDIA graphics driver ({have}) is too old for this engine. Install driver {major} or newer ({how}), "
+            "restart the computer and start the server again.")
 
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
@@ -1035,20 +914,6 @@ def hip_family(arch: str) -> str:
     return next((name for name, archs in HIP_FAMILIES if arch in archs), arch)
 
 
-#: AMD architectures no ready-made engine package of this release covers. Empty since 0.2.2: the RX 6000 series (gfx1030 / gfx1031; gfx1032 from 0.2.16) has
-#: its own package (Linux `rx6000`, Windows `rdna2`; built, not tested on a real RX 6000 card). The mechanism stays for the next card family
-#: that has none: a family in this table gets the plain "no ready-made engine" line instead of "Ask for the X build".
-NO_PACKAGE_HIP: dict[str, str] = {}
-NO_PACKAGE_SENTENCE = ("This release has no ready-made Strata engine for the AMD {0} series. Strata can only run on it with an engine built for "
-                       "that card (docs/AMD_HIP.md, \"RDNA2\").")
-
-
-def no_package_note(archs) -> str | None:
-    """One plain sentence when some of these architectures (gfx1030 ...) have no ready-made package in this release, else None."""
-    families = sorted({NO_PACKAGE_HIP[a] for a in archs if a in NO_PACKAGE_HIP})
-    return NO_PACKAGE_SENTENCE.format(" and ".join(families)) if families else None
-
-
 def hip_preference(archs) -> int:
     """Tie-break between two AMD engine packages of one version that both cover a PC (a computer with an RX 7900 beside an RX 6800): the
     RX 6000 package (gfx103x code only) never wins over another family's, so adding it changed nothing for a PC that was served before."""
@@ -1058,17 +923,13 @@ def hip_preference(archs) -> int:
 
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
-    if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
-        have = sorted({hip_family(a) for a in here})
-        return (f"This computer has an AMD {' and '.join(have)} card ({', '.join(sorted(set(here)))}). {no_package_note(here)}")
     built_for = sorted({hip_family(a) for a in built})
     have = sorted({hip_family(a) for a in here})
     make = lambda names: " and ".join(names)  # noqa: E731
-    return (f"This build of Strata is for AMD {make(built_for)} cards. This computer has an AMD {make(have)} card ({', '.join(sorted(set(here)))}). "
+    return (f"This build of One Stratosphere is for AMD {make(built_for)} cards. This computer has an AMD {make(have)} card ({', '.join(sorted(set(here)))}). "
             f"Ask for the {make(have)} build.")
 
 
-RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
 MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
 
 
@@ -1077,7 +938,7 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     families = sorted({hip_family(a) for a in archs if any(a in group for _, group in HIP_FAMILIES)})
     built_for = f"AMD {' and '.join(families)}" if built == "hip" and families else MAKE_NAMES.get(built, built)
     make = MAKE_NAMES.get(here, here)
-    return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
+    return f"This engine is built for {built_for} cards. Select an engine built for your {make} card."
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
@@ -1168,7 +1029,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     usable = [item for item in usable if not item.local]
     if not usable:
         names = ", ".join(item.root.name for item in chosen_only)
-        raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
+        raise EngineMissing(f"only unselected local builds are available ({names})",
                             base, problems=problems)
     # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
     return max(usable, key=lambda item: (_version_key(item.version), _version_key(item.min_driver.get("nvidia", "0")),
@@ -1207,7 +1068,7 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:
-    """What `strata components engine` and the app's host report. Always answers; never raises for a missing engine."""
+    """Report installed components and compatibility, including any missing engine."""
     base = root or components_dir()
     found, problems = scan(base)
     backend = split_backend(backend)[0] or None if backend else backend    # `components engine --backend amd` = the hip family
@@ -1219,8 +1080,8 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
               "backend": backend or detected, "backend_source": "requested" if backend else how,
               "installed": [item.to_dict() for item in found], "problems": problems,
               "engine": None, "usable": False, "notice": None, "acquires": False,
-              "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
-              "update_available": cached_offers(base)}
+              "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": None,
+              "update_available": {}}
     try:
         chosen = resolve(base, backend=backend, full=full)
         report["engine"] = chosen.to_dict()

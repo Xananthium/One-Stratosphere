@@ -24,6 +24,7 @@ checked separately: the new parser keeps the value exact.
 import importlib.util
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -166,6 +167,32 @@ def joined(events):
     return out
 
 
+def compact_argument_syntax(events):
+    """Account for the wire format's two deliberate reductions in JSON fragments.
+
+    The opening quote now travels with the key. Trailing numbers and booleans
+    travel with the closing brace. Keep string contents and call IDs separate.
+    """
+    out = []
+    for kind, text, call_ in events:
+        if kind == "tool_args" and out and out[-1][0] == kind and out[-1][2] == call_:
+            prev = out[-1][1]
+            if text == '"' and re.fullmatch(r',?"\w+":', prev):
+                out[-1] = (kind, prev + text, call_)
+                continue
+            if text == "}":
+                while len(out) >= 2:
+                    key, value = out[-2:]
+                    if (key[0] != kind or value[0] != kind or key[2] != call_ or value[2] != call_
+                            or not re.fullmatch(r',?"\w+":', key[1])
+                            or not re.fullmatch(r'-?\d+|true|false', value[1])):
+                        break
+                    text = key[1] + value[1] + text
+                    del out[-2:]
+        out.append((kind, text, call_))
+    return out
+
+
 def chunkings(text, seed):
     """Whole, fixed sizes, every character, and a seeded random split (token-like deltas of 1..12 characters)."""
     yield "whole", [text]
@@ -231,8 +258,8 @@ class GenesisReplay(unittest.TestCase):
                     self.assertEqual(Service.with_shared(Stub(effort), dict(req), "openai"), old_rule(req, effort))
 
     def test_outputs_give_identical_events(self):
-        """Every event identical once a call's consecutive "tool_args" pieces are joined; with token-like deltas
-        (1-3 characters, the seeded 1-12 split) identical piece for piece too.  The one allowed difference: when a
+        """Compare every event and the joined client text. For token-like deltas also compare each string piece.
+        For larger deltas a literal close may require an extra piece. When a
         delta brings a literal `</parameter>` in a value together with the real close and a `<parameter=NA` whose name
         is still arriving, the new parser (77794e34: the same name again would be part of the value) holds the
         arguments from the literal tag until the name is complete - the same text, in one more piece."""
@@ -248,7 +275,7 @@ class GenesisReplay(unittest.TestCase):
                                 a = run(new, req, thinking, parts, stream_tools, recover, reason)
                                 b = run(old, req, thinking, parts, stream_tools, recover, reason)
                                 self.assertEqual(joined(a), joined(b))
-                                if a != b:
+                                if a != compact_argument_syntax(b):
                                     regrouped.append((label, cut))
                                     self.assertNotIn(cut, ("size1", "size2", "size3", "random"))
                                     self.assertIn("</parameter>", text)

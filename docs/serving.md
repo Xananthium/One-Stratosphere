@@ -81,3 +81,27 @@ curl -N http://127.0.0.1:8001/v1/chat/completions \
 During a read, `live.slots[].prompt_read` advances after a piece finishes
 on all stages. `reused` counts the prefix supplied from cache. On a
 108,660-token request we saw 20 intermediate updates before generation.
+
+### Send an image
+
+With the [vision profile](prepare.md#download-the-weights) running, try the
+three-card illustration in this repository. The client sends the image inline.
+
+```python
+import base64
+from pathlib import Path
+import requests
+
+base = "http://127.0.0.1:8001/v1"
+model = requests.get(f"{base}/models").json()["data"][0]["id"]
+png = base64.b64encode(Path("docs/images/three-cards.png").read_bytes()).decode()
+content = [
+    {"type": "text", "text": "How many graphics cards do you see?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}},
+]
+reply = requests.post(f"{base}/chat/completions", json={
+    "model": model, "messages": [{"role": "user", "content": content}],
+})
+reply.raise_for_status()
+print(reply.json()["choices"][0]["message"]["content"])
+```

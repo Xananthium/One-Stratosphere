@@ -16,7 +16,7 @@
 
 namespace fnx {
 
-constexpr const char* SPLIT_REPORT_URL = "https://github.com/Niko1221/Strata/issues/new?template=amd_split_report.yml";
+constexpr const char* SPLIT_REPORT_URL = "https://github.com/Xananthium/One-Stratosphere/issues/new";
 
 // the architectures Strata has run the split on (gcnArchName starts with one of these)
 inline bool arch_tested(const std::string& gcn_arch) { return gcn_arch.rfind("gfx1201", 0) == 0; }
@@ -35,7 +35,7 @@ inline SelftestDecision selftest_decide(const std::string& gcn_arch, const char*
     if (tested && !forced) return d;
     const std::string arch = gcn_arch.substr(0, gcn_arch.find(':'));
     if (!tested)
-        d.lines.push_back("The split engine is experimental on this card (" + arch + "): Strata has not run it on this architecture. Please report whether it works: " +
+        d.lines.push_back("The split engine is experimental on this card (" + arch + "). Please report your result at " +
                           std::string(SPLIT_REPORT_URL));
     d.run = true;
     std::string covered, bad;

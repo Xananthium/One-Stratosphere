@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Strata's bounded queue models and replay the C++ controllers. Requires PDD Kit and C++20."""
+"""Run the bounded queue models and replay the C++ controllers. Requires PDD Kit and C++20."""
 
 import json
 import subprocess

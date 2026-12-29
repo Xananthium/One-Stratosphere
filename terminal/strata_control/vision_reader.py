@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-CPU_READER = "strata-vision"
+CPU_READERS = ("one-vision", "strata-vision")
 GPU_READER = "strata-vision-hip"
 SYCL_READER = "strata-vision-sycl"
 GPU_READERS = (GPU_READER, SYCL_READER)       # the GPU reader of an engine folder: the first one it carries
@@ -72,12 +72,17 @@ def reader_name(base: str, windows: bool) -> str:
     return base + (".exe" if windows else "")
 
 
+def supports_cpu(name: str) -> bool:
+    """The CUDA helper can also encode on CPU. Accept profiles from either executable name."""
+    return name.lower().removesuffix(".exe") in CPU_READERS
+
+
 def find(folder: Path | str, windows: bool, *, mac: bool = False) -> dict:
     """The readers in an engine folder: {"cpu": Path | None, "gpu": Path | None}.  On a Mac (mac=True) `strata-vision` is both: it has
     Metal built in and `--gpu` picks the GPU."""
     folder = Path(folder)
     found = {}
-    for key, bases in (("cpu", (CPU_READER,)), ("gpu", GPU_READERS)):
+    for key, bases in (("cpu", CPU_READERS), ("gpu", GPU_READERS)):
         paths = [folder / reader_name(base, windows) for base in bases]
         found[key] = next((p for p in paths if p.is_file()), None)
     if mac:
@@ -200,7 +205,7 @@ def cpu_fallback(vision_cfg: dict, same_program: bool = False) -> dict | None:
     if not cpu and same_program:
         # the NVIDIA reader and the Mac's are one program: without --gpu it reads on the CPU (same picture tokens, so the same answers)
         exe = str(vision_cfg.get("exe") or "")
-        if Path(exe).name.lower() not in (CPU_READER, CPU_READER + ".exe"):
+        if not supports_cpu(Path(exe).name):
             return None
         cpu = exe
     if not cpu:

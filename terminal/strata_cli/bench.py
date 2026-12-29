@@ -6,12 +6,6 @@ sampled from telemetry; missing signals stay unknown. It does not tune a model.
 
 from __future__ import annotations
 
-try:
-    from strata_control.private_files import private_mkdir as _private_mkdir
-except ImportError:                                     # a thin bundle (monitor only) ships without strata_control
-    def _private_mkdir(path, *, parents=False, exist_ok=True):
-        path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
-        return path
 import hashlib
 import http.client
 import json
@@ -32,9 +26,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from strata_cli.client import ClientError, Endpoint, _NoRedirect
-from strata_control.profiles import ProfileError
+from strata_control.private_files import private_mkdir as _private_mkdir
 from strata_control import atomic as _atomic_mod
 from strata_control import posix_owner
+
+
+class ProfileError(ValueError):
+    def __init__(self, message: str, exit_code: int = 2):
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 SCHEMA = 1
@@ -168,39 +168,6 @@ def _environment(snapshot: dict) -> dict:
             "selected_devices": (topology.get("selected_devices") or [])[:16],
             "stages": (topology.get("stages") or [])[:16], "devices": devices,
             "source": "server_telemetry; driver, engine binary and model artifact hashes not attested"}
-
-
-def _managed_match(profile_identity: dict, endpoint_root: str, snapshot: dict) -> dict:
-    """Check a local owner host without persisting its control token or launch MAC."""
-    from strata_control import runtime
-
-    name, revision = profile_identity.get("profile"), profile_identity.get("revision")
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) or \
-            not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{16}", revision):
-        return {"matched": False, "reason": "saved_profile_required"}
-    try:
-        owner = runtime.status(name)
-        plan = runtime.plan_restart(name)
-    except (OSError, ProfileError, ValueError):
-        return {"matched": False, "reason": "owner_unavailable"}
-    instance = (snapshot.get("instance") or {}).get("id")
-    if (not owner.get("ok") or owner.get("state") != "ready" or
-            owner.get("launch_attested") is not True or owner.get("api_identity_verified") is not True or
-            owner.get("generation_ready") is not True):
-        return {"matched": False, "reason": "owner_not_verified"}
-    if (not plan.get("ok") or plan.get("changed") is not False):
-        return {"matched": False, "reason": "profile_or_source_changed"}
-    if (not isinstance(instance, str) or owner.get("instance_id") != instance or
-            plan.get("current_instance_id") != instance):
-        return {"matched": False, "reason": "instance_mismatch"}
-    if (owner.get("profile_revision") != revision or
-            plan.get("current_profile_revision") != revision or
-            plan.get("candidate_profile_revision") != revision):
-        return {"matched": False, "reason": "profile_revision_mismatch"}
-    if owner.get("api_url") != endpoint_root:
-        return {"matched": False, "reason": "endpoint_mismatch"}
-    return {"matched": True, "reason": "managed_launch_checked", "instance_id": instance,
-            "profile_revision": revision}
 
 
 def _event_result(event: dict, first_ns: int | None,
@@ -743,8 +710,7 @@ def progress(path: Path) -> dict:
 
 def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "serving-smoke",
         concurrency: int = 4, repeat: int = 1, request_timeout: float = 120,
-        profile_identity: dict | None = None, condition: str | None = None,
-        require_managed_match: bool = False) -> dict:
+        profile_identity: dict | None = None, condition: str | None = None) -> dict:
     if suite not in SUITES:
         raise ProfileError("unknown serving benchmark suite")
     maximum = 64 if suite == "parallel-overload-v1" else 16
@@ -757,12 +723,7 @@ def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "ser
     before = telemetry.snapshot()
     instance = (before.get("instance") or {}).get("id")
     if not instance or (before.get("model") or {}).get("loaded") is not True:
-        raise ProfileError("benchmark needs a loaded Strata instance with versioned telemetry", 5)
-    managed_before = None
-    if require_managed_match:
-        managed_before = _managed_match(profile_identity or {}, endpoint.root, before)
-        if not managed_before["matched"]:
-            raise ProfileError("managed benchmark preflight failed: " + managed_before["reason"], 5)
+        raise ProfileError("benchmark needs a loaded One Stratosphere instance with versioned telemetry", 5)
     if suite == "parallel-overload-v1":
         work = before.get("work") or {}
         limit = work.get("admission_limit")
@@ -849,19 +810,12 @@ def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "ser
             success = (not cancelled and len(phases) == len(planned_phases)
                        and all(p["passed"] for p in phases)
                        and (after.get("instance") or {}).get("id") == instance)
-            managed_after = (_managed_match(profile_identity or {}, endpoint.root, after)
-                             if require_managed_match else None)
-            if require_managed_match and (not managed_after["matched"] or
-                                          managed_after.get("instance_id") != managed_before.get("instance_id")):
-                success = False
             report = {"schema_version": SCHEMA, "kind": "strata.serving.benchmark",
                       "run_id": uuid.uuid4().hex, "suite": suite, "started_at": started,
                       "finished_at": _utc_now(), "server_root": endpoint.root,
                       "condition": condition, "environment": _environment(before),
                       "profile_identity": profile_identity,
-                      "profile_running_match": "managed_launch_checked" if require_managed_match and success else "unverified",
-                      "profile_running_check": {"before": managed_before, "after": managed_after}
-                      if require_managed_match else None,
+                      "profile_running_match": "unverified", "profile_running_check": None,
                       "instance_id": instance, "model_id": (before.get("model") or {}).get("id"),
                       "planned_phases": planned_phases,
                       "before": _sample(before), "after": _sample(after), "phases": phases,
@@ -871,8 +825,6 @@ def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "ser
                                       "no engine batch-window or stage mapping measurement",
                                       "condition is operator-supplied; monitor attachment is not verified",
                                       "environment fields come from server telemetry, not hardware attestation",
-                                      "managed launch is checked only at the beginning and end; post-start changes are not continuously verified"
-                                      if require_managed_match else
                                       "selected local profile is not authenticated as the running instance's config",
                                       "driver and model artifact hashes not verified by this suite"] +
                                      (["client-disconnect cancellation is inferred from a server counter and "

@@ -1,4 +1,4 @@
-"""Local operator contracts shared by terminal and future Desktop clients."""
+"""Local runtime support for One Stratosphere."""
 import sys
 if sys.platform == "win32":
     # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the

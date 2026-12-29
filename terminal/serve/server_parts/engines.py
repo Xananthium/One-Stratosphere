@@ -927,14 +927,12 @@ def engine_has_text(exe: str, needle: bytes) -> bool | None:
 
 
 def draft_costs_dir() -> Path:
-    """Where the learned draft cost tables live: beside the saved tunings (strata_control/presets.py), in the user's Strata settings folder
-    (%APPDATA%\\Strata\\draft-costs, ~/.config/strata/draft-costs), which the Windows uninstaller's "remove my data" deletes with them.
-    STRATA_DRAFT_COSTS_DIR: another folder (tests and test jobs, which never write into a real settings folder)."""
+    """Keep draft latency measurements with the other local server data."""
     explicit = os.environ.get("STRATA_DRAFT_COSTS_DIR")
     if explicit:
         return Path(explicit).expanduser()
-    from strata_control import profiles
-    return profiles.profile_dir().parent / "draft-costs"
+    from strata_control import paths
+    return paths.state_base() / "draft-costs"
 
 
 def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
@@ -1024,9 +1022,7 @@ def hip_no_card_message(devices: list[dict]) -> str:
     """The plain line when the engine has code for none of the computer's cards."""
     cards = ", ".join(f"{d['name'] or 'graphics card'} ({d['arch'] or 'unknown'}{', integrated' if d['integrated'] else ''})" for d in devices)
     built = next((m.group(1) for d in devices for m in [re.search(r"compiled for \(([^)]*)\)", d["cannot_run"] or "")] if m), "")
-    text = f"[strata] none of this computer's graphics cards has code in this Strata engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
-    note = engine_component.no_package_note([d["arch"] for d in devices])
-    return text + (f" {note}" if note else "")
+    return f"[strata] none of this computer's graphics cards has code in this One Stratosphere engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
 
 
 def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]:

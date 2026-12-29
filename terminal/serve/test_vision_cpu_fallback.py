@@ -46,6 +46,15 @@ class Construction(unittest.TestCase):
         v = self.make(max_tokens=1024)
         self.assertEqual(v.fallback[0][v.fallback[0].index("--max-tokens") + 1], "1024")
 
+    def test_prepared_encoder_keeps_the_same_binary_when_gpu_memory_is_full(self):
+        for name in ("one-vision", "one-vision.exe"):
+            exe = "/build-vision/bin/" + name
+            v = self.make(exe=exe, max_tokens=300)
+            self.assertEqual(v.fallback[0][0], exe)
+            self.assertIn("--gpu", v.spawn[0])
+            self.assertNotIn("--gpu", v.fallback[0])
+            self.assertIsNone(self.make(exe=exe + ".other").fallback)
+
     def test_a_cpu_reader_has_nothing_to_fall_back_to(self):
         self.assertIsNone(self.make(gpu=False).fallback)
 

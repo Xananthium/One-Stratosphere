@@ -50,6 +50,10 @@ def main():
             sys.exit(f"Build tool missing: {exc.filename}")
         return 0
     if command == "serve":
+        if any(a.split("=", 1)[0] == "--engine" for a in args):
+            print("one-stratosphere serve selects the native engine. Remove --engine and use --config FILE to select a model.",
+                  file=sys.stderr)
+            return 2
         if not any(a == "--config" or a.startswith("--config=") for a in args):
             args[:0] = ["--config", str(ROOT / "models/iq3_s/server.json")]
         if not any(a in ("-h", "--help") for a in args):

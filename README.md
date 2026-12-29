@@ -62,8 +62,9 @@ in **82 ms** at the median.
 ## Get started
 
 The [three-card setup](docs/prepare.md) uses Linux, Python 3.11 or newer,
-CMake, Ninja, a C++20 compiler and the CUDA toolkit. Have the two IQ3_S
-shards and the Qwen draft layer ready.
+CMake 3.24 or newer, Ninja, a C++20 compiler and the CUDA toolkit.
+[Download the two IQ3_S shards](docs/prepare.md#download-the-weights) into
+`/data/IQ3_S`. Put the vision projector beside them for image requests.
 
 ```sh
 git clone https://github.com/Xananthium/One-Stratosphere.git
@@ -72,9 +73,12 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r terminal/requirements.txt
 ./one-stratosphere build --arch 86
-./one-stratosphere prepare --model /data/IQ3_S --mtp /data/mtp/rt
+./one-stratosphere prepare --model /data/IQ3_S --fetch-mtp
 ./one-stratosphere serve --port 8001
 ```
+
+Preparation fetches the 31 draft tensors from Qwen and builds a 16-stream
+profile. [Use a local draft layer](docs/prepare.md#prepare-offline) for an offline install.
 
 Open [chat](http://127.0.0.1:8001/) or point an OpenAI-compatible client at
 `http://127.0.0.1:8001/v1`. The same server accepts Anthropic Messages
