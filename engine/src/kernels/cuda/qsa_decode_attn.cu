@@ -542,20 +542,22 @@ template <bool DPP> __device__ __forceinline__ float warp_max_x(float v) {
 }
 // The 12 heads' lane sums (`part[12..15]` zero), reduce-scattered with warp_sum's pairing order (xor 16, 8, 4, 2, 1):
 // every output adds the same two operands at every level, so each sum is bit for bit warp_sum's (float add commutes),
-// for 16 shuffles instead of 12 x 5.  Lane l ends holding head head_of_lane(l); lanes l and l^1 agree.
-template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
-    float r8[8];
+// for 16 shuffles instead of 12 x 5. On the packed Q4 path, split 12 into 6 then 3 instead of carrying four
+// padded heads through the first two exchanges. In each group of eight lanes only the first three pairs store.
+template <bool DPP, int N> __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
+    float r8[N / 2];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < N / 2; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + shfl_x<DPP, 16>(hi ? part[i] : part[i + 8]);
+        r8[i] = (hi ? part[i + N / 2] : part[i]) + shfl_x<DPP, 16>(hi ? part[i] : part[i + N / 2]);
     }
     float r4[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < N / 4; ++i) {
         const bool hi = (lane & 8) != 0;
-        r4[i] = (hi ? r8[i + 4] : r8[i]) + shfl_x<DPP, 8>(hi ? r8[i] : r8[i + 4]);
+        r4[i] = (hi ? r8[i + N / 4] : r8[i]) + shfl_x<DPP, 8>(hi ? r8[i] : r8[i + N / 4]);
     }
+    if constexpr (N == 12) r4[3] = r4[1];  // duplicate head 1 into the unused pair
     float r2[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -669,7 +671,24 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     // that bounds this phase (24 x 16 B per lane per cell, against the FMAs) by NC; every dot product is the same
     // expression as for a single cell, so the scores are unchanged.
     constexpr int NC = NC_;   // CUDA 2 (4 measured slower on a V100: the registers cost occupancy); HIP gfx103x 8
-    const int hd = head_of_lane(lane);
+    const auto key = [&](long long row, float* out) {
+        if constexpr (pack) {
+            // Each 18-byte Q4_0 block is halfword aligned. Four lanes share a block, selecting one
+            // eight-byte half of the codes and either its low or its high nibbles.
+            constexpr int words = sizeof(block_q4_0) / sizeof(uint16_t);
+            const auto* block = reinterpret_cast<const uint16_t*>(p.k_q4) + (row * (HD / QK4_0) + lane / 4) * words;
+            const float d = __half2float(__ushort_as_half(__ldg(block)));
+            const int shift = (lane & 2) * 2;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned pair = __ldg(block + 1 + (lane & 1) * 4 + i) >> shift;
+                out[2 * i]     = float(int(pair & 15) - 8) * d;
+                out[2 * i + 1] = float(int((pair >> 8) & 15) - 8) * d;
+            }
+        } else load8<KV_MODE>(p, false, row, lane * 8, out);
+    };
+    const int hd = pack ? (lane / 8) * 3 + (lane / 2) % 4 : head_of_lane(lane);
+    const bool store = (lane & 1) == 0 && (pack ? (lane & 7) < 6 : hd < G);
     for (int i = 0; i < CHUNK / WARPS; i += NC) {
         int cc[NC];
         bool all_ok = true;
@@ -681,7 +700,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         if (all_ok) {
             float kk[NC][8];
 #pragma unroll
-            for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+            for (int j = 0; j < NC; ++j) key(srow[cc[j]], kk[j]);
             float pp[NC][16];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
@@ -696,8 +715,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             for (int j = 0; j < NC; ++j) {
 #pragma unroll
                 for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
-                const float sj = reduce12<DPP_>(pp[j], lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                const float sj = reduce12<DPP_, pack ? 12 : 16>(pp[j], lane);
+                if (store) sp[hd][cc[j]] = sj * scale;
             }
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
@@ -707,7 +726,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                     continue;
                 }
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                key(srow[c], k8);
                 float part[16];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
@@ -718,8 +737,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                 }
 #pragma unroll
                 for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float s = reduce12<DPP_>(part, lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                const float s = reduce12<DPP_, pack ? 12 : 16>(part, lane);
+                if (store) sp[hd][c] = s * scale;
             }
         }
     }
@@ -757,10 +776,37 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
 #if !defined(__HIPCC__)
-    if constexpr (pack) asm volatile("cp.async.wait_all;" ::: "memory");
+    if constexpr (pack) {
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        const bool masked = __syncthreads_or(t < CHUNK && srow[t] < 0);
+        // Both nibbles share one byte and the same weights. Keep each dimension's ascending FMA order.
+        if (t >= HD / 2) return;
+        const int d = (t / 16) * QK4_0 + t % 16;
+        float lo[G] = {}, hi[G] = {};
+        const auto fold = [&](int c) {
+            const auto* block = reinterpret_cast<const block_q4_0*>(p.v_q4) + c * (HD / QK4_0) + t / 16;
+            const float scale = __half2float(__ushort_as_half(block->d));
+            const uint8_t code = block->qs[t % 16];
+            fold_cell<G>(lo, spt[c], float(int(code & 15) - 8) * scale);
+            fold_cell<G>(hi, spt[c], float(int(code >> 4) - 8) * scale);
+        };
+        if (!masked) {
+#pragma unroll 2
+            for (int c = 0; c < CHUNK; ++c) fold(c);
+        } else {
+#pragma unroll 1
+            for (int c = 0; c < n_here; ++c) if (srow[c] >= 0) fold(c);
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            float* dst = part_acc + ((size_t) slot * G + h) * HD + d;
+            dst[0] = lo[h];
+            dst[16] = hi[h];
+        }
+        return;
+    }
 #endif
     __syncthreads();
-    const auto value = [&](int c, long long row) { return load_v1<KV_MODE>(p, pack ? c : row, t); };
     // values: thread t owns dimension t for all 12 heads.
     float acc[G];
 #pragma unroll
@@ -776,8 +822,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
         if ((r0 | r1 | r2 | r3) < 0) break;
-        const float v0 = value(c, r0), v1 = value(c + 1, r1);
-        const float v2 = value(c + 2, r2), v3 = value(c + 3, r3);
+        const float v0 = load_v1<KV_MODE>(p, r0, t), v1 = load_v1<KV_MODE>(p, r1, t);
+        const float v2 = load_v1<KV_MODE>(p, r2, t), v3 = load_v1<KV_MODE>(p, r3, t);
         fold(c, v0);
         fold(c + 1, v1);
         fold(c + 2, v2);
@@ -785,7 +831,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     }
     for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
-        fold(c, value(c, srow[c]));
+        fold(c, load_v1<KV_MODE>(p, srow[c], t));
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
@@ -866,8 +912,8 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
     }
 }
 
-template <int U, bool MTP = false>
-__global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restrict__ part_acc,
+template <int U, bool MTP = false, int Tile = HD>
+__global__ void __launch_bounds__(Tile) attn_merge_v2_kernel(const float* __restrict__ part_acc,
                                                            const float* __restrict__ part_m,
                                                            const float* __restrict__ part_l, int n_chunks,
                                                            const int32_t* __restrict__ steps,
@@ -884,7 +930,7 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
     const int h = blockIdx.x;                 // global query head
     const int kvh = h / G, hl = h % G;
-    const int d = threadIdx.x;
+    const int d = (Tile == HD ? 0 : blockIdx.z * Tile) + threadIdx.x;
     // chunk c of this head: part_m / part_l [(kvh * n_chunks + c) * G + hl], part_acc [that * HD + d]
     const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
     const float* pm = part_m + base;
@@ -892,8 +938,14 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     const float* pa = part_acc + base * HD + (size_t) d;
     const int n_full = n_act - n_act % U;
     float M = -FLT_MAX;
-    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
-    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+    if constexpr (Tile < HD) {
+        // All lanes in a warp need the same maximum. The sums below retain their exact chunk order.
+        for (int c = threadIdx.x & 31; c < n_act; c += 32) M = fmaxf(M, pm[(size_t) c * G]);
+        M = warp_max(M);
+    } else {
+        for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+        if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+    }
     float L = 0.0f, acc = 0.0f;
     for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
     if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
@@ -1032,11 +1084,23 @@ int attn_merge_v2() {
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
+template <bool MTP = false>
 void launch_merge(int v2, const float* part_acc, const float* part_m, const float* part_l, int n_chunks,
-                  const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st) {
+                  const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st,
+                  const MtpRow* rows = nullptr) {
+#if STRATA_CUDA_DRAFT_EXIT
+    // A long draft window has hundreds of partials per head but few heads in flight.
+    // Split the output dimensions so more SMs can work on the same row.
+    if (v2 && G == 12 && n_chunks >= 128 && n_q <= 4) {
+        constexpr int tile = 64;
+        attn_merge_v2_kernel<32, MTP, tile><<<dim3(n_head, n_q, HD / tile), tile, 0, st>>>(
+            part_acc, part_m, part_l, n_chunks, steps, attn, stride, rows);
+        return;
+    }
+#endif
     if (v2)
-        attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, steps,
-                                                                         attn, stride);
+        attn_merge_v2_kernel<kMergeU, MTP><<<dim3(n_head, n_q), HD, 0, st>>>(
+            part_acc, part_m, part_l, n_chunks, steps, attn, stride, rows);
     else
         attn_merge_kernel<<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);
 }
@@ -1181,8 +1245,7 @@ void mtp_attention(const MtpRow* rows, int n, const float* q, const int32_t* ids
     attn_chunk_kernel_pre75<2, 2, false, const MtpRow*><<<dim3(chunks, s.n_head_kv, n), THREADS, 0, stream>>>(
         q, rows, ids, steps, s.n_head_kv, s.page_size, 1.0f / sqrtf(float(HD)),
         nullptr, nullptr, nullptr, chunks, cap);
-    attn_merge_v2_kernel<kMergeU, true><<<dim3(s.n_head, n), HD, 0, stream>>>(
-        nullptr, nullptr, nullptr, chunks, steps, output, 0, rows);
+    launch_merge<true>(1, nullptr, nullptr, nullptr, chunks, steps, output, 0, s.n_head, n, stream, rows);
 }
 #endif
 

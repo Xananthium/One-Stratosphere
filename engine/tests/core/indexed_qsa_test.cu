@@ -2,6 +2,7 @@
 // Build with the engine's STRATA_VERIFY_MAX_T and link with strata_kernels.
 #include "strata/kernels/indexed_qsa.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/mtp_batch.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -77,6 +78,14 @@ int main() {
         for (auto& f:x) f=std::uniform_real_distribution<float>(-0.4f,0.4f)(rng);
         return upload(x);
     };
+    auto packed=[&] {
+        std::vector<block_q4_0> blocks(bytes/sizeof(block_q4_0));
+        for (auto& block:blocks) {
+            block.d=0x3000u | (rng() & 0x83ffu);  // signed fp16 scales with magnitude in [1/8, 1/4)
+            for (auto& code:block.qs) code=uint8_t(rng());
+        }
+        return reinterpret_cast<uint8_t*>(upload(blocks));
+    };
     auto* verdict=upload(std::vector<int32_t>(N*(W+2)));
     auto make_slots=[&] {
         std::vector<QsaSlot> v(N);
@@ -85,8 +94,8 @@ int main() {
             std::vector<int32_t> pages(C/4);
             for (int j=0;j<C/4;++j) pages[j]=(j*37+i*11)%(C/4);
             x.kv.page_table=upload(pages);
-            x.kv.k_q4=upload(std::vector<uint8_t>(bytes,0x26+i));
-            x.kv.v_q4=upload(std::vector<uint8_t>(bytes,0x31-i));
+            x.kv.k_q4=packed();
+            x.kv.v_q4=packed();
             x.index={values(3*D),values(D),values(B*D),upload(std::vector<int32_t>{0})};
             x.snapshot=values(3*D);
             x.verdict=verdict+i*(W+2);
@@ -244,6 +253,48 @@ int main() {
         same("deep selection", ids, other, W * cap);
     }
     ck(cudaFree(logits));
+#if STRATA_CUDA_DRAFT_EXIT
+    // Wrap the slot pools to fill 128 chunks and a tail. Replay with a fully
+    // masked row, a stopped row and a short row over stale draft partials.
+    constexpr int lanes=MtpInputs::capacity, span=8192+3;
+    const auto partials=qsa_decode_attn_scratch_floats(span,s);
+    float* work;
+    ck(cudaMalloc(&work,(lanes+1)*partials*sizeof(float)));
+    std::vector<MtpRow> draft(lanes);
+    std::vector<int32_t> cells(lanes*span);
+    for (int t=0;t<lanes;++t) {
+        draft[t].kv=slots[t].kv;
+        draft[t].scratch=work+(lanes-t)*partials;
+        // Cells 64..131 mask a whole chunk and part of its neighbor.
+        ck(cudaMemsetAsync(const_cast<int32_t*>(draft[t].kv.page_table)+16,0xff,17*sizeof(int32_t),cs));
+        for (int j=0;j<span;++j) cells[t*span+j]=(64*t+j)%C;
+    }
+    auto* draft_rows=upload(draft);
+    auto* window=upload(cells);
+    const int widths[][lanes]={{span,span,span,span},{8192,4,0,65}};
+    for (int n=1;n<=lanes;++n) {
+        Graph replay(cs,[&] { mtp_attention(draft_rows,n,q,window,steps,span,s,a,cs); });
+        for (const auto& width:widths) {
+            std::vector<int32_t> st(n*kStepCount);
+            for (int t=0;t<n;++t) st[t*kStepCount+kStepWidth]=width[t];
+            ck(cudaMemcpyAsync(steps,st.data(),st.size()*sizeof(int32_t),cudaMemcpyHostToDevice,cs));
+            ck(cudaMemsetAsync(a,0xff,n*H*sizeof(float),cs));
+            replay.run(cs);
+            // Force the original unpacked chunk and scalar merge for each slot.
+            for (int t=0;t<n;++t) {
+                const auto* step=steps+t*kStepCount;
+                qsa_decode_attn_chunks_only(q+t*H,slots[t].kv,window+t*span,step,span,s,work,1,0,cs);
+                qsa_decode_attn_merge_only(step,span,s,work,b+t*H,1,0,cs);
+            }
+            ck(cudaStreamSynchronize(cs));
+            same("draft attention",a,b,n*H);
+        }
+    }
+    ck(cudaFree(window));
+    ck(cudaFree(draft_rows));
+    ck(cudaFree(work));
+    std::puts("draft QSA: long and mixed Q4_0 windows bitwise identical to per-row reference");
+#endif
     ck(cudaStreamDestroy(cs));
     std::printf("indexed QSA: %d replays bitwise identical including KV, selection and speculative commits\n",W*3);
 }
