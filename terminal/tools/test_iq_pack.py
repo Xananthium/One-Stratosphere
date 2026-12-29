@@ -426,6 +426,28 @@ def expected_experts(model):
 
 class SplitArtifactTests(unittest.TestCase):
     setUpClass = require_gguf_py(unittest.TestCase)
+
+    def interrupt_second_layer(self, first, pack):
+        original = iq_pack.expert_segments
+
+        def interrupt(parts):
+            if layers.call_count == 2:
+                raise KeyboardInterrupt("second layer interrupted")
+            return original(parts)
+
+        with patch.object(iq_pack, "expert_segments", side_effect=interrupt) as layers:
+            with self.assertRaises(KeyboardInterrupt):
+                run_pack(first, pack, "--experts-bin")
+
+    def test_expert_segments_share_source_storage_in_disk_order(self):
+        parts = [np.full((4, width), i, dtype=np.uint8) for i, width in enumerate((64, 64, 32, 16))]
+        segments = list(iq_pack.expert_segments(parts))
+        self.assertEqual(len(segments), 16)
+        for index, segment in enumerate(segments):
+            expert, role = divmod(index, len(parts))
+            self.assertTrue(np.shares_memory(segment, parts[role][expert]))
+        self.assertEqual(b"".join(segments), np.concatenate(parts, axis=1).tobytes())
+
     def test_four_shards_and_a_layer_split_per_role(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
@@ -512,17 +534,7 @@ class SplitArtifactTests(unittest.TestCase):
             root = Path(tmp)
             paths = split_model(root)
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("stopped part-way")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
+            self.interrupt_second_layer(paths[0], pack)
             self.assertFalse((pack / "experts.bin").exists())
             self.assertFalse((pack / "experts.bin.src.json").exists())
             # the index stops part-way too: the old pack's files stay as they were
@@ -540,17 +552,7 @@ class SplitArtifactTests(unittest.TestCase):
             root = Path(tmp)
             paths = split_model(root)
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
+            self.interrupt_second_layer(paths[0], pack)
             want = expected_experts(iq_pack.Model(paths[0]))
             lines = [ln.split() for ln in (pack / "native_experts.txt").read_text().splitlines() if ln and not ln.startswith("#")]
             one_layer = int(lines[1][3])                                                  # where layer 1 starts
@@ -560,18 +562,12 @@ class SplitArtifactTests(unittest.TestCase):
             # a partial write after the recorded layer (the kill came mid-write) is cut off
             with open(pack / "experts.bin.tmp", "ab") as f:
                 f.write(b"garbage")
-            written = []
-            real_layer = iq_pack.np.concatenate
-
-            def counting(parts, axis):
-                written.append(1)
-                return real_layer(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", counting):
+            with patch.object(iq_pack, "expert_segments", wraps=iq_pack.expert_segments) as segments:
                 rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             self.assertIn("keeping its first 1 of 2 layers and continuing with layer 1", log)
             self.assertEqual((pack / "experts.bin").read_bytes(), want)
-            self.assertEqual(len(written), 2)                  # one layer re-read to check the kept one, one layer written
+            self.assertEqual(segments.call_count, 2)                  # one layer re-read to check the kept one, one layer written
             self.assertFalse((pack / "experts.bin.tmp").exists())
             self.assertFalse((pack / "experts.bin.tmp.json").exists())
             self.assertEqual(json.loads((pack / "experts.bin.src.json").read_text())["bytes"], len(want))
@@ -584,17 +580,7 @@ class SplitArtifactTests(unittest.TestCase):
             other = split_model(root / "a", name="other", seed=100)
             paths = split_model(root / "b")
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(other[0], pack, "--experts-bin")
+            self.interrupt_second_layer(other[0], pack)
             rc, log = run_pack(paths[0], pack, "--experts-bin")          # the same geometry, other weights
             self.assertEqual(rc, 0, log)
             self.assertIn("cannot be continued: starting it again", log)
@@ -605,17 +591,7 @@ class SplitArtifactTests(unittest.TestCase):
             root = Path(tmp)
             paths = split_model(root)
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
+            self.interrupt_second_layer(paths[0], pack)
             data = bytearray((pack / "experts.bin.tmp").read_bytes())
             data[0] ^= 0xFF                                               # the disk lost a bit
             (pack / "experts.bin.tmp").write_bytes(bytes(data))

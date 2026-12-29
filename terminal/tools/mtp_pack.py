@@ -1,10 +1,6 @@
-"""tools/mtp_pack.py - plan v0.3 P6 prep: the MTP draft block as a Strata GGUF, from the BF16 tensors.
+"""Pack the 31 BF16 draft tensors downloaded by one-stratosphere prepare --fetch-mtp.
 
-llama.cpp's qwen4exp converter drops the MTP head (`supports_mtp_export = False`), and the flyweight MTP GGUF is
-no longer on this PC, so Strata packs its own from the 31 `mtp.*` tensors fetched by tools/mtp_fetch.py:
-
-    python tools/mtp_pack.py --src Desktop/Strata/mtp-bf16 --experts q2_0 --out mtp-q2_0.gguf
-    python tools/mtp_pack.py --src ... --experts q4_0 --out mtp-q4_0.gguf       (acceptance comparison arm)
+    python terminal/tools/mtp_pack.py --src models/iq3_s/mtp/source --experts q2_0 --out mtp-q2_0.gguf
 
 Layout: dense tensors (attention, indexer, hyper-connections, shared expert, router, fc/norms) stay BF16 (F32 for
 1-D norms), ~0.18 GB. The routed experts keep the checkpoint's fused layout - `gate_up_proj` [512, 1280, 2560] and
@@ -137,7 +133,7 @@ QUANT = {"q2_0": (q2_0, gguf.GGMLQuantizationType.Q2_0, 64, 18),
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", required=True, help="directory written by tools/mtp_fetch.py fetch")
+    ap.add_argument("--src", required=True, help="directory containing mtp-manifest.json and the BF16 tensors")
     ap.add_argument("--experts", choices=sorted(QUANT), default="q2_0")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check-experts", type=int, default=8, help="experts per tensor used for the error report")

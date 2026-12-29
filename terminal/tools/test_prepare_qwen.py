@@ -49,7 +49,8 @@ class PrepareTest(unittest.TestCase):
         self.src.mkdir()
         self.rt = self.out / "mtp/rt"
 
-    def test_pack_and_reuse(self):
+    @patch("urllib.request.urlopen")
+    def test_pack_and_reuse(self, request):
         make_model(self.root)
         model = {name: (self.root / name).stat().st_size for name in prep.MODEL}
         first, ple = (self.root / name for name in model)
@@ -69,7 +70,9 @@ class PrepareTest(unittest.TestCase):
             profile.write_text("{}")
             with patch.object(prep, "run") as run:
                 prep.prepare(self.root, self.src, self.out)
+                prep.main(["--model", str(self.root), "--fetch-mtp", "--out", str(self.out)])
                 run.assert_not_called()
+                request.assert_not_called()
             self.assertEqual(profile.read_text(), "{}")
             (self.out / "pack/native_experts.txt").write_text("stale")
             with self.assertRaisesRegex(ValueError, "does not match"):

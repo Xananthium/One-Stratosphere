@@ -595,6 +595,13 @@ def read_json(path: pathlib.Path):
         return None
 
 
+def expert_segments(parts):
+    """Interleave projections in expert order as views into their source shards."""
+    for expert in zip(*parts, strict=True):
+        for role in expert:
+            yield memoryview(role)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -662,17 +669,16 @@ def main() -> int:
             return None
         return tail.view(np.uint8)
 
-    def layer_blobs(l, blob, ts):
-        """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
+    def layer_segments(l, blob, ts):
+        """Yield gate, up, down and optional scale tail for each expert. Reject invalid NVFP4 scales."""
         parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
         if any(t.type_name == "NVFP4" for t in ts):
             tail = nvfp4_tails(l, ts)
             if tail is None:
                 return None
             parts.append(tail)
-        chunk = np.concatenate(parts, axis=1)
-        assert chunk.shape == (n_expert, blob)
-        return chunk
+        assert sum(p.shape[1] for p in parts) == blob
+        return expert_segments(parts)
 
     if reuse:
         # the sidecar names the shards by name and size, which a re-quantized or fine-tuned checkpoint of the same
@@ -745,13 +751,12 @@ def main() -> int:
         k = done.get("layers") if isinstance(done, dict) and done.get("want") == want else None
         if isinstance(k, int) and 0 < k <= len(layout) and part.stat().st_size >= (layout[k][3] if k < len(layout) else offset):
             l, gt, dt, off, blob, ts = layout[k - 1]
-            last = layer_blobs(l, blob, ts)
+            last = layer_segments(l, blob, ts)
             if last is not None:
                 with open(part, "rb") as f:
                     f.seek(off)
-                    kept = f.read(n_expert * blob)
-                if kept == last.tobytes():
-                    start = k
+                    if all(f.read(len(segment)) == segment for segment in last):
+                        start = k
         if start:
             print("the earlier packing was interrupted: keeping its first %d of %d layers and continuing with layer %d"
                   % (start, len(layout), start), flush=True)
@@ -763,10 +768,10 @@ def main() -> int:
             fo.truncate(resume_at)       # whatever followed the last recorded layer is a partial write
             fo.seek(resume_at)
         for l, gt, dt, off, blob, ts in layout[start:]:
-            chunk = layer_blobs(l, blob, ts)
-            if chunk is None:
+            segments = layer_segments(l, blob, ts)
+            if segments is None:
                 return 1
-            fo.write(chunk.tobytes())
+            fo.writelines(segments)
             fo.flush()
             os.fsync(fo.fileno())
             note = out / "experts.bin.tmp.json.new"

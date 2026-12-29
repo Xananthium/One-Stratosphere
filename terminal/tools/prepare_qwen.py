@@ -1,6 +1,7 @@
-"""Prepare local Qwen3.8-Flash-Next GSQ-RCO IQ3_S files for One Stratosphere."""
+"""Prepare Qwen3.8-Flash-Next GSQ-RCO IQ3_S files for One Stratosphere."""
 import argparse
 import hashlib
+from http.client import HTTPException
 import json
 from pathlib import Path
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import fetch_mtp
 from gguf_reader import GGUFFile
 from one_profile import write_profile
 
@@ -46,28 +48,28 @@ def check_pack(pack):
         raise ValueError(f"incomplete pack at {pack}")
 
 
-def check_source(src):
+def check_source(src, *, fetch=False):
     # An incomplete range download can have the expected length and still produce a useless draft layer.
-    tensors = json.loads((src / "mtp-manifest.json").read_text())
+    manifest = fetch_mtp.MANIFEST if fetch else src / "mtp-manifest.json"
+    tensors = json.loads(manifest.read_text())
     hashes = {t["name"]: t["sha256"] for t in tensors}
     source = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     if len(tensors) != len(hashes) or source != MTP_SOURCE:
         raise ValueError("expected the 31 Qwen3.8-Flash-Next BF16 MTP tensors")
+    if fetch:
+        return fetch_mtp.fetch(src, tensors)
     for t in tensors:
-        digest = hashlib.sha256()
         with (src / t["file"]).open("rb") as f:
-            for chunk in iter(lambda: f.read(4 << 20), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != t["sha256"]:
-            raise ValueError(f"wrong bytes for {t['name']}")
+            if hashlib.file_digest(f, "sha256").hexdigest() != t["sha256"]:
+                raise ValueError(f"wrong bytes for {t['name']}")
 
 
 def prepare_mtp(src, rt):
-    if not src.is_dir() and not src.is_file():
+    if src is not None and not src.is_dir() and not src.is_file():
         raise ValueError(f"missing MTP input {src}")
-    if (src / "rt/experts.bin").is_file():
+    if src is not None and (src / "rt/experts.bin").is_file():
         src = src / "rt"
-    ready = (src / "experts.bin").is_file()
+    ready = src is not None and (src / "experts.bin").is_file()
     if rt.exists() or rt.is_symlink():
         check_sizes(rt, RUNTIME)
         if (rt / "draft_vocab.bin").read_bytes() != VOCAB.read_bytes() or (
@@ -84,10 +86,11 @@ def prepare_mtp(src, rt):
                 (stage / name).symlink_to(src / name)
         else:
             gguf = src
-            if src.is_dir():
-                check_source(src)
+            if src is None or src.is_dir():
+                source = src or rt.parent / "source"
+                check_source(source, fetch=src is None)
                 gguf = Path(tmp) / "mtp-q2_0.gguf"
-                run("mtp_pack.py", "--src", src, "--experts", "q2_0", "--out", gguf)
+                run("mtp_pack.py", "--src", source, "--experts", "q2_0", "--out", gguf)
             else:
                 meta = GGUFFile(src).metadata
                 if meta.get("strata.mtp.expert_format") != "q2_0" or meta.get("strata.mtp.source_sha256") != MTP_SOURCE:
@@ -125,14 +128,17 @@ def prepare(model, mtp, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="one-stratosphere prepare", description=__doc__)
+    parser = argparse.ArgumentParser(prog="one-stratosphere prepare", description=__doc__, allow_abbrev=False)
     parser.add_argument("--model", required=True, type=Path, help="GGUF directory or first shard")
-    parser.add_argument("--mtp", required=True, type=Path, help="BF16 tensor folder, Q2_0 MTP GGUF or runtime folder")
+    draft = parser.add_mutually_exclusive_group(required=True)
+    draft.add_argument("--mtp", type=Path, help="local BF16 tensor folder, Q2_0 MTP GGUF or runtime folder")
+    draft.add_argument("--fetch-mtp", action="store_true", help="fetch 31 draft tensors from Hugging Face (5.21 GB)")
     parser.add_argument("--out", type=Path, default=TOOLS.parents[1] / "models/iq3_s", help="default: models/iq3_s")
     args = parser.parse_args(argv)
     try:
-        prepare(*(p.expanduser().absolute() for p in (args.model, args.mtp, args.out)))
-    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+        mtp = None if args.fetch_mtp else args.mtp.expanduser().absolute()
+        prepare(args.model.expanduser().absolute(), mtp, args.out.expanduser().absolute())
+    except (ValueError, OSError, HTTPException, KeyError, TypeError, subprocess.CalledProcessError) as e:
         parser.error(str(e))
 
 

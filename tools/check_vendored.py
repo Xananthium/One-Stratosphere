@@ -27,8 +27,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 TREE = os.path.join("engine", "third_party", "strata-ggml")
 GGML_RENAMED = {}   # (no file of engine/third_party/strata-ggml has another name upstream: the quant header is ours since 0.2.16, engine/include/strata/quant)
 # every vendored tree: (folder, maps a path in the tree to the path in the llama.cpp checkout at the pin)
-GGUF_PY_MAP = (("gguf/", "gguf-py/gguf/"), ("converter/conversion/", "conversion/"), ("converter/convert_hf_to_gguf.py", "convert_hf_to_gguf.py"),
-               ("converter/LICENSE", "LICENSE"), ("LICENSE", "gguf-py/LICENSE"), ("pyproject.toml", "gguf-py/pyproject.toml"))
+GGUF_PY_MAP = (("gguf/", "gguf-py/gguf/"), ("LICENSE", "gguf-py/LICENSE"), ("pyproject.toml", "gguf-py/pyproject.toml"))
 STB_MAP = (("stb_image.h", "vendor/stb/stb_image.h"),)   # engine/third_party/stb: the one header, from llama.cpp's vendor/stb
 BEGIN, END = "<!-- vendored-files:begin -->", "<!-- vendored-files:end -->"
 NOT_LISTED = {"UPSTREAM.md"}          # the manifest itself
