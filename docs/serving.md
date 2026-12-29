@@ -58,6 +58,24 @@ On a miss the GPU can discard the old copy and load the incoming expert
 from RAM. The live ranking adapts during serving. Repeated launches use
 the saved profile and cumulative routing counts in the model directory.
 
+The default profile writes `models/iq3_s/expert-profile.bin.routes.csv`.
+Each row identifies one layer and expert. `rank` orders all pairs by
+decode and verification traffic. `layer_rank` and `prefill_layer_rank`
+show how often that expert is selected relative to its neighbors in the
+same layer. `resident` is 1 when the expert has an assigned GPU slot.
+
+To list the layer and expert IDs with zero recorded selections during
+both generation and prompt processing, run
+
+```sh
+awk -F, 'NR > 1 && $4 == 0 && $8 == 0 {print $2, $3}' models/iq3_s/expert-profile.bin.routes.csv
+```
+
+`expert-profile.bin.history/` holds the first snapshot saved each UTC day.
+To measure usage between snapshots, match rows by `layer` and `expert_id`
+and subtract `decode_verify_routes` and `prefill_routes` separately. Ranks
+can change between saves.
+
 ## Try the API
 
 Start the [prepared profile](prepare.md) with `./one-stratosphere serve --port 8001`.

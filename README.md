@@ -17,23 +17,25 @@ on the GPUs, and one queue for chat, coding agents and images.
 
 Seven clients were already streaming replies from **98K-token histories**
 when an eighth client sent a **32,758-token** prompt. The new reply started in
-**7.36 seconds**. The other seven delivered **1,264 text updates** during that read.
+**7.37 seconds**. The other seven delivered **1,277 text updates** during that read.
 
 ## On three RTX 3090s
 
 We ran Qwen3.8-Flash-Next GSQ-RCO IQ3_S on three 24 GB cards with 16 conversation
-slots. These are total output tokens per second, including the wait for the first token.
+slots. Speeds are in output tokens per second. Totals include the wait for
+the first token. The last column measures each reply from its first text
+update to its last.
 
-| Conversations | Short prompts | 98K history + new turn | Median per reply at 98K |
+| Conversations | Total on short prompts | Total on 98K follow-ups | Median per reply at 98K |
 | ---: | ---: | ---: | ---: |
-| 1 | 146.5 | 131.4 | 145.9 |
-| 4 | 367.4 | 320.5 | 95.6 |
-| 8 | **484.3** | **379.2** | **61.6** |
+| 1 | 147.3 | 132.5 | 141.1 |
+| 4 | 367.0 | 315.7 | 96.7 |
+| 8 | **490.0** | **392.5** | **62.1** |
 
-At eight streams, short-prompt throughput grew from **222.1 to 484.3 tok/s**
-and median time to first token fell from **1.60 s to 388 ms**.
+At eight streams, short-prompt throughput grew from **222.1 to 490.0 tok/s**
+and median time to first token fell from **1.60 s to 379 ms**.
 A repeated 108,660-token prompt reused 108,655 tokens and started replying
-in **82 ms** at the median.
+in **83 ms** at the median.
 
 [See all runs and latency measurements](docs/benchmarks.md) · [Download the CSV](docs/rtx-3090.csv)
 
@@ -41,10 +43,12 @@ in **82 ms** at the median.
 
 ![Three graphics cards process parallel streams of requests](docs/images/three-cards.png)
 
-- **Continuous batching.** New requests join at GPU handoffs. A short request
-  can start while other cards finish an earlier prompt.
-- **Vision batching.** Image prompts share passes with each other and with text.
-  Each conversation keeps its own image embeddings and positions.
+- **Continuous batching.** New requests join at GPU handoffs. A 45-token
+  request took a disconnected client's slot and started replying in
+  **1.20 seconds** while seven other prompts were still loading.
+- **Vision batching.** Two image requests and two text requests shared
+  [one prompt step](docs/benchmarks.md#vision-batching). Each conversation
+  keeps its own image embeddings and positions.
 - **Simpler setup.** Set the stream count once. The scheduler derives the
   groups, reserves room for active replies and sizes prompt pieces using
   each card’s memory and measured transfer speed.
@@ -52,7 +56,8 @@ in **82 ms** at the median.
   completed pages and copy a page when a branch writes to it.
 - **Live expert ranking.** All 24,576 experts stay in RAM. The cards start
   with 70% in their base cache, use spare KV space for more and adapt as
-  requests arrive. Lifetime counts include rarely used experts.
+  requests arrive. [Inspect lifetime counts](docs/serving.md#expert-placement)
+  for every expert, including those with zero recorded selections.
 - **Native speculative decoding.** Qwen proposes up to three tokens per
   stream. Reusable CUDA graphs verify several replies together, and each
   stream commits its own accepted tokens.

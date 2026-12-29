@@ -26,12 +26,12 @@ MTP proposed up to three tokens per stream. Automatic prefill fitted
 
 | Input | Streams | Total tok/s | Median tok/s per reply | Median first token | p95 update gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 76–85 new tokens | 1 | 146.5 | 155.7 | 128 ms | 16 ms |
-| 76–85 new tokens | 4 | 367.4 | 102.2 | 262 ms | 23 ms |
-| 76–85 new tokens | 8 | **484.3** | 67.8 | 388 ms | 35 ms |
-| 98K cached + new turn | 1 | 131.4 | 145.9 | 338 ms | 17 ms |
-| 98K cached + new turn | 4 | 320.5 | 95.6 | 806 ms | 26 ms |
-| 98K cached + new turn | 8 | **379.2** | 61.6 | 1,690 ms | 40 ms |
+| 76–85 new tokens | 1 | 147.3 | 156.6 | 128 ms | 16 ms |
+| 76–85 new tokens | 4 | 367.0 | 101.6 | 266 ms | 23 ms |
+| 76–85 new tokens | 8 | **490.0** | 69.0 | 379 ms | 35 ms |
+| 98K cached + new turn | 1 | 132.5 | 141.1 | 359 ms | 17 ms |
+| 98K cached + new turn | 4 | 315.7 | 96.7 | 766 ms | 26 ms |
+| 98K cached + new turn | 8 | **392.5** | 62.1 | 1,536 ms | 40 ms |
 
 Each row pools three bursts of 512 output tokens per reply. Total throughput
 divides all output tokens by elapsed wall time, including admission. Per-reply
@@ -40,7 +40,7 @@ column is the 95th percentile of intervals between text updates in a reply.
 
 ### Changes across builds
 
-These build IDs match the [CSV](rtx-3090.csv). All three used the same short
+These build IDs match the [CSV](rtx-3090.csv). Each run used the same short
 prompts and fixed seeds on the same cards.
 
 | Serving build | 1 stream | 4 streams | 8 streams | 8-stream first token |
@@ -48,25 +48,68 @@ prompts and fixed seeds on the same cards.
 | Initial run · `c79856aae4b3` | 91.5 | 185.6 | 222.1 | 1,596 ms |
 | Staged snapshots · `140711a84da8` | 146.7 | 368.4 | 494.8 | 388 ms |
 | Transfer-aware scheduler · `81a481e7a83c` | 146.5 | 367.4 | 484.3 | 388 ms |
+| [One Stratosphere · `a6cd47ade25e`](https://github.com/Xananthium/One-Stratosphere/commit/a6cd47ade25eb6ba299eb4160ef65509d6eab1ae) | 147.3 | 367.0 | **490.0** | **379 ms** |
+
+We also compared the last two builds on **98K cached histories**.
+
+| Serving build | 1 stream | 4 streams | 8 streams | 8-stream first token |
+| --- | ---: | ---: | ---: | ---: |
+| Transfer-aware scheduler · `81a481e7a83c` | 131.4 | 320.5 | 379.2 | 1,690 ms |
+| One Stratosphere · `a6cd47ade25e` | 132.5 | 315.7 | **392.5** | **1,536 ms** |
 
 ### Long requests and mixed traffic
 
 Eight new conversations loaded **784,619 tokens** in total. The first
-started replying after **17.35 s**, the median after **66.23 s** and the
-last after **113.44 s**. Each requested one output token. Nine repeats of
-a separate 108,660-token input reused 108,655 tokens each. Median first
-token was **82 ms**.
+started replying after **17.33 s**, the median after **65.97 s** and the
+last after **113.09 s** from the start of the burst. Each requested one
+output token. Nine repeats of a separate 108,660-token input reused
+108,655 tokens each. Median time to first token was **83 ms**.
 
 Seven warm conversations then generated 512 tokens each. After each had
 sent at least 16 updates, the client submitted a 32,758-token prompt asking
 for 96 output tokens.
 
-| What the client measured | Staged snapshots | Transfer-aware scheduler |
-| --- | ---: | ---: |
-| First token on the new prompt | 8.50 s | 7.36 s |
-| Text updates/s across the seven ongoing replies during the read | 146 | 172 |
-| p95 gap between updates | 139 ms | 109 ms |
-| Time for all eight replies | 16.83 s | 14.76 s |
+| What the client measured | Staged snapshots | Transfer-aware scheduler | One Stratosphere |
+| --- | ---: | ---: | ---: |
+| First token on the new prompt | 8.50 s | 7.36 s | 7.37 s |
+| Text updates/s across the seven ongoing replies during the read | 146 | 172 | 173 |
+| p95 gap between updates | 139 ms | 109 ms | 108 ms |
+| Time for all eight replies | 16.83 s | 14.76 s | 14.48 s |
+
+In a separate eight-client run we disconnected one client after its
+first update. A new 45-token request took the same slot and received its
+first token **1.20 s** later, while the other seven clients were still
+loading prompts. All seven completed their replies.
+
+### Vision batching
+
+Two clients sent pictures of different numbers. Two more sent text requests.
+The scheduler admitted all four in one step, processing **6,961 prompt rows**
+in **2.15 s**. The next step processed 5,811 more prompt rows alongside
+87 decode rows. All four clients received their expected numbers. You can
+[try an image](serving.md#send-an-image) with the illustration above.
+
+### Q4 attention on the RTX 3090
+
+The [CUDA change](../engine/src/kernels/cuda/qsa_decode_attn.cu) reads both
+4-bit values in a byte together and splits the final reduction across
+more thread blocks on long drafts. Model weights stayed at IQ3_S.
+
+The [paired CUDA timings](q4-attention.csv) cover 98,161 tokens of history.
+The draft head attended to a 32,768-token window. Figures are median
+microseconds per operation on one card.
+
+| Operation | Active rows | Paired runs | Original | Updated |
+| --- | ---: | ---: | ---: | ---: |
+| Draft attention | 1 | 20 | 180.2 | 122.9 |
+| Draft attention | 2 | 20 | 327.2 | 229.1 |
+| Draft attention | 3 | 20 | 467.5 | 333.3 |
+| Draft attention | 4 | 20 | 623.6 | 441.3 |
+| Indexed attention | 16 | 11 | 130.6 | 107.5 |
+| Score, select and attend | 16 | 15 | 309.8 | 281.6 |
+
+All 1,172 attention merge cases and 48 indexed replays matched their
+reference outputs bit for bit.
 
 ### How many pieces?
 
