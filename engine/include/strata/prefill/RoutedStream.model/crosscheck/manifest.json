@@ -1,0 +1,12 @@
+{
+  "replay": ["python3", "replay.py"],
+  "files": [
+    "engine/include/strata/prefill/routed_stream.hpp",
+    "engine/src/prefill/prefill.cpp",
+    "engine/include/strata/prefill/RoutedStream.model/RoutedStream.tla",
+    "engine/include/strata/prefill/RoutedStream.model/crosscheck/trace.cpp",
+    "engine/include/strata/prefill/RoutedStream.model/crosscheck/replay.py",
+    "engine/include/strata/prefill/RoutedStream.model/crosscheck/Replay.tla",
+    "engine/include/strata/prefill/RoutedStream.model/crosscheck/Replay.cfg"
+  ]
+}

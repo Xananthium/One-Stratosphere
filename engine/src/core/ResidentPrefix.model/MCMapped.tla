@@ -1,0 +1,3 @@
+---- MODULE MCMapped ----
+EXTENDS MCResidentPrefix
+====

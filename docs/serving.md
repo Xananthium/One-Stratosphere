@@ -1,0 +1,83 @@
+# Serving long conversations
+
+[One Stratosphere](../README.md) · [Setup](prepare.md) · [Benchmark data](benchmarks.md)
+
+## Why we changed prompt admission
+
+The original design made a sensible tradeoff for someone chatting on a single
+GPU. It served one request by default. With batching enabled, several replies
+could decode together. It admitted prompts one at a time, using the same
+chunk boundaries as a solo read to preserve the order of the arithmetic.
+Byte-identical repeats required additional controls for caching, routing
+and sampling.
+
+Our workload is several agents sharing three GPUs. A short tool result can
+arrive while another agent is loading 98,000 tokens. Keeping the original
+admission order could leave that short turn waiting behind the long read.
+
+One Stratosphere schedules the outstanding work across conversations.
+A prompt can finish and start generating while its neighbors keep loading.
+Each stream owns its sampling state. We test the math of optimized kernels
+against reference outputs and test the scheduler for progress, cancellation
+and isolation between conversations.
+
+## How the three cards work together
+
+1. **Reserve the next replies.** Running decoders get rows first. The
+   scheduler spends the remaining budget on uncached prompt tokens.
+2. **Pack the reads.** Text and image prompts can enter the same step.
+   Each request retains its own image embeddings, positions and cache keys.
+   The next group can enter GPU 0 while GPUs 1 and 2 finish earlier work.
+3. **Choose the split.** The [planner](../engine/include/strata/program/prefill_step.hpp)
+   accounts for checkpoint boundaries, transfer time on each card and
+   the cost of each pass. Smaller pieces can overlap more work.
+4. **Verify drafts together.** The native draft head proposes up to three
+   tokens per stream. Each stream accepts its own prefix. CUDA graphs reuse
+   the same row buffers across requests.
+5. **Reuse state.** The KV cache grows in pages. Branches can share completed
+   pages. A write to a shared tail gets a private page. Idle conversations can
+   move to the RAM cache with their recurrent state and draft history.
+
+### One setting per decision
+
+The prepared profile sets `parallel` to 16. With 16 verifier rows and up
+to three drafts per slot, four slots fit per group. The engine selects four
+groups. Change `parallel` to choose the number of simultaneous streams, or
+use `--parallel` for one launch. The scheduler recalculates the groups.
+
+Conflicting explicit stream counts and incompatible group sizes are reported
+at startup. A single `drafting` choice selects the proposer. The supplied
+profile uses native MTP. Automatic prefill fits each stage and charges
+running decode work before admitting more prompt tokens.
+
+### Expert placement
+
+All 24,576 experts stay in pinned RAM. Each GPU gets a ranked base cache.
+Free KV pages can hold extra experts until a conversation needs them.
+On a miss the GPU can discard the old copy and load the incoming expert
+from RAM. The live ranking adapts during serving. Repeated launches use
+the saved profile and cumulative routing counts in the model directory.
+
+## Try the API
+
+Start the [prepared profile](prepare.md) with `./one-stratosphere serve --port 8001`.
+Open [chat](http://127.0.0.1:8001/) or send a streaming request.
+
+```sh
+curl -N http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen3.8-Flash-Next-IQ3_S","messages":[{"role":"user","content":"Explain continuous batching in two sentences."}],"stream":true}'
+```
+
+| Endpoint | What to look for |
+| --- | --- |
+| `GET /health` | Service status |
+| `GET /v1/models` | The configured model ID |
+| `GET /v1/load` | Free, busy and waiting slots |
+| `GET /metrics` | Prompt progress, expert placement, effective slots and groups |
+| `POST /v1/chat/completions` | OpenAI-style messages, tools and images |
+| `POST /v1/messages` | Anthropic-style messages, tools and images |
+
+During a read, `live.slots[].prompt_read` advances after a piece finishes
+on all stages. `reused` counts the prefix supplied from cache. On a
+108,660-token request we saw 20 intermediate updates before generation.

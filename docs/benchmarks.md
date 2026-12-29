@@ -1,0 +1,100 @@
+# Three RTX 3090s
+
+[One Stratosphere](../README.md) · [Run-by-run CSV](rtx-3090.csv) · [Scheduler](serving.md)
+
+![Three graphics cards sharing many streams](images/three-cards.png)
+
+## The machine
+
+Qwen3.8-Flash-Next GSQ-RCO IQ3_S ran on Linux with an Intel Core i9-10900X,
+125 GiB of usable RAM and three 24 GiB RTX 3090s. GPUs 0 and 1 shared
+NVLink. The server held all 24,576 experts in 46.84 GiB of pinned RAM.
+
+| GPU | Layers | Base experts | Expert weights | KV pool |
+| --- | --- | ---: | ---: | ---: |
+| 0 | 0–16 | 6,147 | 10.84 GiB | 7,320 MiB |
+| 1 | 17–33 | 6,084 | 11.82 GiB | 7,320 MiB |
+| 2 | 34–47 | 4,969 | 10.03 GiB | 7,320 MiB |
+
+Each card held 21,294 KV blocks of 128 tokens. Sixteen slots shared the
+pool with a 262,144-token limit per conversation. The RAM snapshot cache
+had a 20 GiB budget. Four groups shared a 16-row verifier and native Qwen
+MTP proposed up to three tokens per stream. Automatic prefill fitted
+11,008 rows per stage, giving the scheduler 33,024 rows per step.
+
+## What the clients saw
+
+| Input | Streams | Total tok/s | Median tok/s per reply | Median first token | p95 update gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 76–85 new tokens | 1 | 146.5 | 155.7 | 128 ms | 16 ms |
+| 76–85 new tokens | 4 | 367.4 | 102.2 | 262 ms | 23 ms |
+| 76–85 new tokens | 8 | **484.3** | 67.8 | 388 ms | 35 ms |
+| 98K cached + new turn | 1 | 131.4 | 145.9 | 338 ms | 17 ms |
+| 98K cached + new turn | 4 | 320.5 | 95.6 | 806 ms | 26 ms |
+| 98K cached + new turn | 8 | **379.2** | 61.6 | 1,690 ms | 40 ms |
+
+Each row pools three bursts of 512 output tokens per reply. Total throughput
+divides all output tokens by elapsed wall time, including admission. Per-reply
+speed runs from the first streamed text update through the last. The gap
+column is the 95th percentile of intervals between text updates in a reply.
+
+### Changes across builds
+
+These build IDs match the [CSV](rtx-3090.csv). All three used the same short
+prompts and fixed seeds on the same cards.
+
+| Serving build | 1 stream | 4 streams | 8 streams | 8-stream first token |
+| --- | ---: | ---: | ---: | ---: |
+| Initial run · `c79856aae4b3` | 91.5 | 185.6 | 222.1 | 1,596 ms |
+| Staged snapshots · `140711a84da8` | 146.7 | 368.4 | 494.8 | 388 ms |
+| Transfer-aware scheduler · `81a481e7a83c` | 146.5 | 367.4 | 484.3 | 388 ms |
+
+### Long requests and mixed traffic
+
+Eight new conversations loaded **784,619 tokens** in total. The first
+started replying after **17.35 s**, the median after **66.23 s** and the
+last after **113.44 s**. Each requested one output token. Nine repeats of
+a separate 108,660-token input reused 108,655 tokens each. Median first
+token was **82 ms**.
+
+Seven warm conversations then generated 512 tokens each. After each had
+sent at least 16 updates, the client submitted a 32,758-token prompt asking
+for 96 output tokens.
+
+| What the client measured | Staged snapshots | Transfer-aware scheduler |
+| --- | ---: | ---: |
+| First token on the new prompt | 8.50 s | 7.36 s |
+| Text updates/s across the seven ongoing replies during the read | 146 | 172 |
+| p95 gap between updates | 139 ms | 109 ms |
+| Time for all eight replies | 16.83 s | 14.76 s |
+
+### How many pieces?
+
+In a separate comparison the seven ongoing replies reused 687,070 tokens
+across their histories. We varied the number of pieces for the same
+32,757 new rows. Each pass can upload experts while the GPUs compute.
+
+| Pieces | Rows per piece | Expert uploads across three cards | New first token | p95 gap for ongoing replies |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 10,919 | 41.62 GB | 8.73 s | 130 ms |
+| 5 | 6,551–6,552 | 55.43 GB | 7.79 s | 120 ms |
+| 6 | 5,459–5,460 | 62.82 GB | 7.53 s | 117 ms |
+| 8 | 4,094–4,095 | 76.03 GB | 7.21 s | 118 ms |
+
+## Repeat the runs
+
+Use an idle server with eight available slots and an empty prompt cache.
+The history workload uses eight bundled public excerpts. Run it once per
+fresh cache so the first burst measures cold input.
+
+```sh
+./one-stratosphere bench http://127.0.0.1:8001 --workload short --json short.json
+./one-stratosphere bench http://127.0.0.1:8001 --workload history --json history.json
+```
+
+The short workload warms eight slots, then runs 1/4/8, 4/8/1 and 8/1/4
+streams. The history workload primes eight long conversations with one
+output token each. Follow-ups append an acknowledgement and a writing
+task in rounds of 1/4/8, 8/4/1 and 8/1/4 streams. Both use
+`897623 + 100 × round + stream` for sampling, starting from zero, with
+thinking disabled. The client checks server totals and rejects mixed traffic.

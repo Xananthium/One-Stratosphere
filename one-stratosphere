@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""One Stratosphere · concurrent inference on NVIDIA GPUs.
+
+Usage
+  ./one-stratosphere build [--arch 86] [-j 4]
+  ./one-stratosphere prepare --model PATH --mtp PATH
+  ./one-stratosphere serve [--config FILE] [--port 8001]
+  ./one-stratosphere bench URL --workload short|history
+
+Use --help after a command for its options.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+TERMINAL = ROOT / "terminal"
+
+
+def build(argv):
+    parser = argparse.ArgumentParser(prog="one-stratosphere build", description="Build the CUDA engine and image encoder.")
+    parser.add_argument("--arch", default="native", help="CUDA architecture (default native, RTX 3090 is 86)")
+    parser.add_argument("-j", "--jobs", type=int, default=4, help="parallel build jobs")
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    for source, folder, flag, target in (
+        ("engine", "build", "STRATA_ENABLE_CUDA", "strata"),
+        ("terminal/tools/vision", "build-vision", "STRATA_VISION_CUDA", "strata-vision"),
+    ):
+        subprocess.run(["cmake", "-S", source, "-B", folder, "-G", "Ninja",
+                        "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_PORTABLE=OFF",
+                        f"-D{flag}=ON", f"-DCMAKE_CUDA_ARCHITECTURES={args.arch}"], cwd=ROOT, check=True)
+        subprocess.run(["cmake", "--build", folder, "--target", target, "-j", str(args.jobs)], cwd=ROOT, check=True)
+
+
+def main():
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    command, *args = sys.argv[1:]
+    if command == "build":
+        try:
+            build(args)
+        except subprocess.CalledProcessError as exc:
+            return exc.returncode
+        except FileNotFoundError as exc:
+            sys.exit(f"Build tool missing: {exc.filename}")
+        return 0
+    if command == "serve":
+        if not any(a == "--config" or a.startswith("--config=") for a in args):
+            args[:0] = ["--config", str(ROOT / "models/iq3_s/server.json")]
+        if not any(a in ("-h", "--help") for a in args):
+            args[:0] = ["--engine", "strata"]
+        script = "serve/server.py"
+    elif command == "prepare":
+        script = "tools/prepare_qwen.py"
+    elif command == "bench":
+        script = "tools/serve_load.py"
+    else:
+        sys.exit(f"Unknown command {command!r}.\n\n{__doc__}")
+    os.execv(sys.executable, [sys.executable, "-B", str(TERMINAL / script), *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Offline smoke tests for the serving path. No GPU or model files required.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tests=(batch_read_test prefill_step_test rolling_checkpoints_test slot_kv_plan_test
+       loan_rules_test routed_stream_test conversation_split_failure_test)
+cmake -S engine -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF \
+  -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON
+cmake --build build-check -j 4 --target "${tests[@]}"
+pattern=$(IFS='|'; echo "${tests[*]}")
+ctest --test-dir build-check --output-on-failure --no-tests=error -R "^($pattern)$"
+python3 -B -m unittest terminal.serve.test_continuous_queue terminal.serve.test_parallel \
+  terminal.serve.test_server_script_mode terminal.serve.test_q36_config \
+  terminal.serve.test_web_header_brand terminal.tools.test_prepare_qwen \
+  terminal.tools.test_serve_load terminal.tools.test_one_profile

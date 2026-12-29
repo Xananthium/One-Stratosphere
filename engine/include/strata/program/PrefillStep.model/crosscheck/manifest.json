@@ -1,0 +1,19 @@
+{
+  "replay": ["python3", "replay.py"],
+  "files": [
+    "engine/include/strata/program/prefill_step.hpp",
+    "engine/include/strata/program/batch_read.hpp",
+    "engine/include/strata/prefill/pieces.hpp",
+    "engine/include/strata/program/PrefillStep.model/PrefillStep.tla",
+    "engine/include/strata/program/PrefillStep.model/PrefillStepSpec.tla",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/trace.cpp",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/replay.py",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/Replay.tla",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/Replay.cfg",
+    "engine/include/strata/program/PrefillStep.model/Rolling.tla",
+    "engine/include/strata/program/PrefillStep.model/RollingSpec.tla",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/rolling.cpp",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/RollingReplay.tla",
+    "engine/include/strata/program/PrefillStep.model/crosscheck/RollingReplay.cfg"
+  ]
+}

@@ -1,0 +1,23 @@
+# Local build and runtime artifacts
+/build*/
+/.venv/
+/models/
+/packs/
+/terminal/.venv/
+/terminal/build*/
+/terminal/models/
+.pdd-kit/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.log
+*.gguf
+*.nsys-rep
+*.sqlite
+/.cache/
+/server.json
+/short.json
+/history.json
+*.routes.csv
+*.load-peak.json
+*.shared-settings.json
