@@ -9,6 +9,8 @@
 Qwen3.8-Flash-Next GSQ-RCO IQ3_S ran on Linux with an Intel Core i9-10900X,
 125 GiB of usable RAM and three 24 GiB RTX 3090s. GPUs 0 and 1 shared
 NVLink. The server held all 24,576 experts in 46.84 GiB of pinned RAM.
+Auxiliary threads ran on logical CPUs 10–19. The measured server used a
+per-layer control vector in projection mode on layers 4–44.
 
 | GPU | Layers | Base experts | Expert weights | KV pool |
 | --- | --- | ---: | ---: | ---: |
