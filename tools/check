@@ -11,7 +11,7 @@ pattern=$(IFS='|'; echo "${tests[*]}")
 ctest --test-dir build-check --output-on-failure --no-tests=error -R "^($pattern)$"
 python3 -B -m unittest terminal.serve.test_continuous_queue terminal.serve.test_parallel \
   terminal.serve.test_server_script_mode terminal.serve.test_q36_config \
-  terminal.serve.test_web_header_brand terminal.tools.test_prepare_qwen \
+  terminal.serve.test_web_header_brand terminal.serve.test_web_speculation terminal.tools.test_prepare_qwen \
   terminal.tools.test_serve_load terminal.tools.test_one_profile terminal.tools.test_gguf_reader_malformed \
   terminal.tools.test_fetch_mtp terminal.tools.test_iq_pack.SplitArtifactTests
 PYTHONPATH="$PWD/terminal" python3 -B -m unittest serve.test_vision_cpu_fallback \

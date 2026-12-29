@@ -26,6 +26,8 @@ class SpeculationRow(unittest.TestCase):
         cases = {"dflash2": {"spec": 6, "mtp_max": 6, "lookup": 3, "drafting": "dflash2"},
                  "off": {"spec": 4, "lookup": 3, "drafting": "off"},
                  "mtp": {"spec": 4, "lookup": 0, "drafting": "mtp"},
+                 "adaptive": {"spec": 6, "mtp_max": 4, "batch_mtp_drafts": 5, "lookup": 3, "drafting": "mtp"},
+                 "limited": {"spec": 6, "mtp_max": 4, "batch_mtp_drafts": 2, "drafting": "mtp"},
                  "old": {"spec": 4, "lookup": 3},
                  "none": {"spec": 0, "drafting": "mtp"}}
         script = "const out = {};\n" + "".join(
@@ -38,6 +40,8 @@ class SpeculationRow(unittest.TestCase):
         self.assertIsNone(got["dflash2"], "a DFlash2 engine is not said to draft with the MTP")
         self.assertIsNone(got["off"])
         self.assertEqual(got["mtp"], "MTP drafts up to 3 tokens")
+        self.assertEqual(got["adaptive"], "MTP drafts up to 5 tokens, prompt lookup on")
+        self.assertEqual(got["limited"], "MTP drafts up to 2 tokens")
         self.assertEqual(got["old"], "MTP drafts up to 3 tokens, prompt lookup on")
         self.assertIsNone(got["none"])
 
