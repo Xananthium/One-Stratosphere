@@ -23,6 +23,7 @@ python -m pip install -r terminal/requirements.txt
 | Working on | Start with |
 | --- | --- |
 | Prompt scheduling | [Prefill steps](engine/tests/program/prefill_step_test.cpp) |
+| Adaptive drafting | [Prefix budgets](engine/tests/program/adaptive_verification_test.cpp) and [acceptance estimates](engine/tests/program/acceptance_estimator_test.cpp) |
 | GPU memory | [Slot allocation](engine/tests/program/slot_kv_plan_test.cpp) |
 | Text and image requests | [Continuous queue tests](terminal/serve/test_continuous_queue.py) |
 | Stream limits | [Server settings](terminal/serve/test_parallel.py) |

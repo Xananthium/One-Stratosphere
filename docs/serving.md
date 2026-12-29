@@ -31,7 +31,7 @@ and isolation between conversations.
 3. **Choose the split.** The [planner](../engine/include/strata/program/prefill_step.hpp)
    accounts for checkpoint boundaries, transfer time on each card and
    the cost of each pass. Smaller pieces can overlap more work.
-4. **Verify drafts together.** The native draft head proposes up to three
+4. **Verify drafts together.** Qwen's draft head can propose up to five
    tokens per stream. Each stream accepts its own prefix. CUDA graphs reuse
    the same row buffers across requests.
 5. **Reuse state.** The KV cache grows in pages. Branches can share completed
@@ -40,15 +40,41 @@ and isolation between conversations.
 
 ### One setting per decision
 
-The prepared profile sets `parallel` to 16. With 16 verifier rows and up
-to three drafts per slot, four slots fit per group. The engine selects four
-groups. Change `parallel` to choose the number of simultaneous streams, or
-use `--parallel` for one launch. The scheduler recalculates the groups.
+The prepared profile sets `parallel` to 16. The engine plans four groups
+of four streams. Each group has 16 verifier rows. Its starting budget is
+one current token and three drafts per stream. A stream can use spare rows
+for a fourth or fifth draft. Change `parallel` to choose the number of
+simultaneous streams, or use `--parallel` for one launch. The scheduler
+recalculates the groups.
 
 Conflicting explicit stream counts and incompatible group sizes are reported
 at startup. A single `drafting` choice selects the proposer. The supplied
 profile uses native MTP. Automatic prefill fits each stage and charges
 running decode work before admitting more prompt tokens.
+
+### How each stream earns another draft
+
+Suppose four streams need their current token plus 5, 3, 2 and 2 drafts.
+That fills all 16 rows. The scheduler can verify them in one pass. If the
+next chain cannot fit, it stays intact for a later pass.
+
+The [scheduler](../engine/include/strata/spec/adaptive_verification.hpp)
+estimates how many accepted tokens each extra row will buy. A fifth token
+only helps if all five are accepted, so it multiplies the conditional
+probabilities along each chain. It ranks the prefixes, accounts for the
+cost of each extra draft step and chooses the best estimated output per
+millisecond. The GPU checks fresh confidence before it continues drafting.
+
+We adapted [vLLM's estimator and budget calculation](../LICENSES/README.md)
+to the three-stage pipeline. The server starts from measured costs and
+updates them during requests. The [estimator](../engine/include/strata/spec/acceptance_estimator.hpp)
+learns from accepted drafts and the first rejection, refitting every 100
+scored batches. Startup needs no extra profiling run.
+
+The About tab and `/metrics` field `engine.batch_mtp_drafts` show the
+active ceiling. The engine log reports accepted and offered counts in
+`by_position` order. An explicit `strata_tune.spec_min_p` gives that single
+request a fixed draft threshold. [See the measured counts](benchmarks.md#adaptive-drafting).
 
 ### Expert placement
 

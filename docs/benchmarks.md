@@ -20,20 +20,20 @@ per-layer control vector in projection mode on layers 4–44.
 
 Each card held 21,294 KV blocks of 128 tokens. Sixteen slots shared the
 pool with a 262,144-token limit per conversation. The RAM snapshot cache
-had a 20 GiB budget. Four groups shared a 16-row verifier and native Qwen
-MTP proposed up to three tokens per stream. Automatic prefill fitted
+had a 20 GiB budget. Four groups each had 16 verifier rows. Qwen's native
+draft head used up to five proposals per stream. Automatic prefill fitted
 11,008 rows per stage, giving the scheduler 33,024 rows per step.
 
 ## What the clients saw
 
 | Input | Streams | Total tok/s | Median tok/s per reply | Median first token | p95 update gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 76–85 new tokens | 1 | 147.3 | 156.6 | 128 ms | 16 ms |
-| 76–85 new tokens | 4 | 367.0 | 101.6 | 266 ms | 23 ms |
-| 76–85 new tokens | 8 | **490.0** | 69.0 | 379 ms | 35 ms |
-| 98K cached + new turn | 1 | 132.5 | 141.1 | 359 ms | 17 ms |
-| 98K cached + new turn | 4 | 315.7 | 96.7 | 766 ms | 26 ms |
-| 98K cached + new turn | 8 | **392.5** | 62.1 | 1,536 ms | 40 ms |
+| 76–85 new tokens | 1 | 152.9 | 156.4 | 124 ms | 15.6 ms |
+| 76–85 new tokens | 4 | 383.1 | 104.0 | 267 ms | 22.0 ms |
+| 76–85 new tokens | 8 | **520.8** | 71.3 | 379 ms | 29.7 ms |
+| 98K cached + new turn | 1 | 137.5 | 150.4 | 374 ms | 17.2 ms |
+| 98K cached + new turn | 4 | 314.4 | 95.8 | 792 ms | 24.6 ms |
+| 98K cached + new turn | 8 | **411.3** | 64.1 | 1,259 ms | 34.4 ms |
 
 Each row pools three bursts of 512 output tokens per reply. Total throughput
 divides all output tokens by elapsed wall time, including admission. Per-reply
@@ -50,20 +50,45 @@ prompts and fixed seeds on the same cards.
 | Initial run · `c79856aae4b3` | 91.5 | 185.6 | 222.1 | 1,596 ms |
 | Staged snapshots · `140711a84da8` | 146.7 | 368.4 | 494.8 | 388 ms |
 | Transfer-aware scheduler · `81a481e7a83c` | 146.5 | 367.4 | 484.3 | 388 ms |
-| [One Stratosphere · `a6cd47ade25e`](https://github.com/Xananthium/One-Stratosphere/commit/a6cd47ade25eb6ba299eb4160ef65509d6eab1ae) | 147.3 | 367.0 | **490.0** | **379 ms** |
+| [Three drafts · `a6cd47ade25e`](https://github.com/Xananthium/One-Stratosphere/commit/a6cd47ade25eb6ba299eb4160ef65509d6eab1ae) | 147.3 | 367.0 | 490.0 | 379 ms |
+| [Adaptive drafting · `663d7a653a5c`](https://github.com/Xananthium/One-Stratosphere/commit/663d7a653a5c64ebdf7add3e22ff80cdc41a3e4f) | 152.9 | 383.1 | **520.8** | **379 ms** |
 
-We also compared the last two builds on **98K cached histories**.
+We also measured three builds on **98K cached histories**.
 
 | Serving build | 1 stream | 4 streams | 8 streams | 8-stream first token |
 | --- | ---: | ---: | ---: | ---: |
 | Transfer-aware scheduler · `81a481e7a83c` | 131.4 | 320.5 | 379.2 | 1,690 ms |
-| One Stratosphere · `a6cd47ade25e` | 132.5 | 315.7 | **392.5** | **1,536 ms** |
+| Three drafts · `a6cd47ade25e` | 132.5 | 315.7 | 392.5 | 1,536 ms |
+| Adaptive drafting · `663d7a653a5c` | 137.5 | 314.4 | **411.3** | **1,259 ms** |
+
+### Adaptive drafting
+
+At eight streams, [adaptive drafting](serving.md#how-each-stream-earns-another-draft)
+increased total throughput **6.3% on short prompts** and **4.8% on 98K
+follow-ups**. On the long follow-ups the verifier checked 7,803 proposed
+tokens across three bursts, down from 10,890 for the same 12,288 output
+tokens. The 95th percentile gap between text updates fell from 39.7 to 34.4 ms.
+
+The table counts accepted drafts out of those offered at each position,
+pooled across 1, 4 and 8 streams. Only chains that reached a position
+contribute to that column. [Download the per-run counts](rtx-3090-drafts.csv).
+
+| Input | First | Second | Third | Fourth | Fifth |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short prompts | 6,424 / 9,231 | 1,814 / 2,914 | 468 / 760 | 142 / 237 | 48 / 82 |
+| 98K follow-ups | 6,436 / 9,320 | 1,945 / 3,127 | 579 / 917 | 216 / 312 | 79 / 136 |
+
+The two builds read the same number of new tokens in each paired burst.
+Each generated 39,936 tokens across 78 replies. We loaded the histories
+one at a time for the adaptive run and timed the follow-ups separately.
+We repeated bursts that overlapped other traffic or reused a different
+number of tokens.
 
 ### Long requests and mixed traffic
 
-Eight new conversations loaded **784,619 tokens** in total. The first
-started replying after **17.33 s**, the median after **65.97 s** and the
-last after **113.09 s** from the start of the burst. Each requested one
+On build `a6cd47ade25e`, eight new conversations loaded **784,619 tokens**
+in total. The first started replying after **17.33 s**, the median after
+**65.97 s** and the last after **113.09 s**. Each requested one
 output token. Nine repeats of a separate 108,660-token input reused
 108,655 tokens each. Median time to first token was **83 ms**.
 
@@ -71,7 +96,7 @@ Seven warm conversations then generated 512 tokens each. After each had
 sent at least 16 updates, the client submitted a 32,758-token prompt asking
 for 96 output tokens.
 
-| What the client measured | Staged snapshots | Transfer-aware scheduler | One Stratosphere |
+| What the client measured | Staged snapshots | Transfer-aware scheduler | `a6cd47ade25e` |
 | --- | ---: | ---: | ---: |
 | First token on the new prompt | 8.50 s | 7.36 s | 7.37 s |
 | Text updates/s across the seven ongoing replies during the read | 146 | 172 | 173 |
@@ -85,7 +110,8 @@ loading prompts. All seven completed their replies.
 
 ### Vision batching
 
-Two clients sent pictures of different numbers. Two more sent text requests.
+On build `a6cd47ade25e`, two clients sent pictures of different numbers.
+Two more sent text requests.
 The scheduler admitted all four in one step, processing **6,961 prompt rows**
 in **2.15 s**. The next step processed 5,811 more prompt rows alongside
 87 decode rows. All four clients received their expected numbers. You can

@@ -28,12 +28,16 @@ update to its last.
 
 | Conversations | Total on short prompts | Total on 98K follow-ups | Median per reply at 98K |
 | ---: | ---: | ---: | ---: |
-| 1 | 147.3 | 132.5 | 141.1 |
-| 4 | 367.0 | 315.7 | 96.7 |
-| 8 | **490.0** | **392.5** | **62.1** |
+| 1 | 152.9 | 137.5 | 150.4 |
+| 4 | 383.1 | 314.4 | 95.8 |
+| 8 | **520.8** | **411.3** | **64.1** |
 
-At eight streams, short-prompt throughput grew from **222.1 to 490.0 tok/s**
-and median time to first token fell from **1.60 s to 379 ms**.
+At eight streams, short-prompt throughput grew from **222.1 to 520.8 tok/s**
+and median time to first token fell from **1.60 s to 379 ms**. On eight
+98K follow-ups, adaptive drafting brought the median first token from
+**1.54 s to 1.26 s** and the 95th percentile gap between updates from
+**39.7 ms to 34.4 ms**.
+
 A repeated 108,660-token prompt reused 108,655 tokens and started replying
 in **83 ms** at the median.
 
@@ -58,9 +62,10 @@ in **83 ms** at the median.
   with 70% in their base cache, use spare KV space for more and adapt as
   requests arrive. [Inspect lifetime counts](docs/serving.md#expert-placement)
   for every expert, including those with zero recorded selections.
-- **Native speculative decoding.** Qwen proposes up to three tokens per
-  stream. Reusable CUDA graphs verify several replies together, and each
-  stream commits its own accepted tokens.
+- **Adaptive speculative decoding.** Qwen can draft [up to five tokens](docs/benchmarks.md#adaptive-drafting)
+  per stream. The GPU stops early when another draft is unlikely to pay
+  off. Reusable CUDA graphs verify replies together, and each stream
+  keeps its own accepted tokens.
 
 [Why we changed prompt admission](docs/serving.md#why-we-changed-prompt-admission) · [Inside the scheduler](docs/serving.md#how-the-three-cards-work-together)
 
@@ -95,7 +100,7 @@ at `/v1/messages`. [Connect a client and inspect live requests](docs/serving.md#
 Include regression tests that exercise the change and share the commands
 you ran. [Start with the contributor guide](CONTRIBUTING.md).
 
-[Buy Digital Disconnections a coffee](https://digitaldisconnections.com/coffee) · [MIT license](LICENSE)
+[Buy Digital Disconnections a coffee](https://digitaldisconnections.com/coffee) · [MIT license](LICENSE) · [vLLM credits and license](LICENSES/README.md)
 
 Thanks to **havok2-htwo** for the multi-user work we built on, and to
 [Niko1221 and the Strata contributors](https://github.com/Niko1221/Strata)
