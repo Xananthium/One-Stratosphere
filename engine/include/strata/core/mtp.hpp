@@ -206,7 +206,8 @@ public:
     /// budget when a fit is supplied. Other slots use the min_p threshold.
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
                       int n_early, std::string& err, float min_p = 0.0f,
-                      const spec::AcceptanceFit* fit = nullptr, float draft_stop = 0, int draft_budget = 0);
+                      const spec::AcceptanceFit* fit = nullptr, float draft_stop = 0, int draft_budget = 0,
+                      float row_price = 0);
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
@@ -223,8 +224,8 @@ public:
     int chain_count() const { return chain_n_; }   ///< requested depth in flight, actual proposals after chain_poll
     const int32_t* chain_tok() const { return chain_tok_; }
     const float* chain_prob() const { return chain_prob_; }
-    /// After chain_poll until the next launch. logit(max q) for each adaptive
-    /// draft, NaN for unscored, invalid or skipped positions.
+    /// After chain_poll until the next launch. Top log-odds over the whole
+    /// draft head before sampling filters. NaN for unscored or invalid positions.
     const float* chain_features() const { return h_prob_ + max_t_; }
 
     double ms_draft = 0, ms_prefill = 0;
@@ -266,6 +267,7 @@ public:
 
 private:
     friend class MtpBatch;
+    friend struct MtpParity;  // tests read full logits from the private reference chain
     bool allocate_workspace(bool batch, std::string& err);
     void borrow_head(const MtpDrafter& shared);
     void stage_cell(int row, int64_t cell);
@@ -443,6 +445,7 @@ public:
         const spec::AcceptanceFit* fit = nullptr;
         float draft_stop = 0;
         int draft_budget = 0;
+        float row_price = 0;
     };
     bool prepare(const std::vector<std::unique_ptr<MtpDrafter>>& slots, std::string& err);
     bool launch(const Request* requests, int count, std::string& err);

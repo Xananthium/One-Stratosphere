@@ -31,6 +31,13 @@ inline int drafts_per_slot(int depth, int slots, int chain_rows, int verify_rows
     return room <= 0 ? 0 : depth < room ? depth : room;
 }
 
+// A sampled chain can spend spare rows across the whole physical pass.
+// Preserve a user-specified private MTP limit independently of prompt lookup.
+inline int adaptive_drafts(int prepared, int private_limit, int chain_rows, int group_rows) {
+    const int rows = std::min({prepared, chain_rows, group_rows});
+    return std::max(0, (private_limit > 0 ? std::min(private_limit, rows) : rows) - 1);
+}
+
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all
 /// fit beside the slots, so every round came back full: 16 lost to 32 by the rounds' own time, 64 was 3% behind.)

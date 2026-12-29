@@ -62,6 +62,8 @@ __device__ bool draft_again(const DraftProgress& d, int col, bool adaptive, bool
         }
         edge = __int_as_float(lo);
     }
+    // Spare capacity still costs the slot's frozen verifier row price.
+    if (candidate) edge = fmaxf(edge, d.plan.row_price);
     const float predicted = candidate ? d.survival[d.drafted - 1] * d.confidence : 0.0f;
     const float delta = predicted - edge;
     const float gain = tile_sum(delta < 0.0f ? 0.0f : delta);  // preserve a real NaN

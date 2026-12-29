@@ -696,7 +696,8 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     // One inverse token map per head. Slots reserve only private sampler state.
     if ((pipeline_sampling_ || coupled_draft_env()) && owns_draft_head_ && !dinv_) bytes += (uint64_t) n_vocab * 4;
     if ((coupled_draft_env() || (pipeline_sampling_ && !owns_draft_head_)) && !cparams_) {
-        bytes += (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
+        // At most 64 blocks, each with 64 candidate pairs and one score partial.
+        bytes += (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 65ull * 8ull + 4096;
         if (pipeline_sampling_) bytes += (max_t_ - 1) * kSpecQStride * sizeof(int32_t);
     }
     return bytes;
@@ -2261,7 +2262,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
             const auto& r = **tile++;
             if (!check(cudaStreamWaitEvent(r.slot->cs_, r.copied, 0)) ||
                 !r.slot->chain_launch(r.keep, r.tokens, r.p, r.keep - 1, nullptr, 0, r.depth, 0, err,
-                                      r.min_p, r.fit, r.draft_stop, r.draft_budget))
+                                      r.min_p, r.fit, r.draft_stop, r.draft_budget, r.row_price))
                 return false;
             ++singletons_;
             --count;
@@ -2293,7 +2294,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
                       d.m_out_, d.m_prob_, sample ? d.cparams_ : nullptr, d.cring_, d.m_q_, d.cscratch_,
                       r.depth, 0, r.min_p};
             if (sample && r.fit) {
-                in.row.draft.plan = {r.draft_budget, r.draft_stop, *r.fit};
+                in.row.draft.plan = {r.draft_budget, r.draft_stop, *r.fit, r.row_price};
                 in.row.features = d.m_prob_ + d.max_t_;
             }
         }
@@ -2324,7 +2325,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err, float min_p,
-                              const spec::AcceptanceFit* fit, float draft_stop, int draft_budget) {
+                              const spec::AcceptanceFit* fit, float draft_stop, int draft_budget, float row_price) {
     const OnDevice on_device(device_);
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
@@ -2359,7 +2360,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         chain_min_p_ = min_p;
         std::memcpy(h_row_ + 2, &chain_min_p_, sizeof(chain_min_p_));
         if (sampled && chain_progress()) {
-            const kernels::DraftBudget plan = fit ? kernels::DraftBudget{draft_budget, draft_stop, *fit}
+            const kernels::DraftBudget plan = fit ? kernels::DraftBudget{draft_budget, draft_stop, *fit, row_price}
                                                   : kernels::DraftBudget{};
             std::memcpy(h_row_ + kPlanWord, &plan, sizeof(plan));
         }

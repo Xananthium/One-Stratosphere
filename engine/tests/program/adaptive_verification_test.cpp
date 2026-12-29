@@ -43,7 +43,7 @@ int main() {
         batch.add(1, strong, 2, population);
         const auto p = batch.plan(2, 2, 3, {1, 0, .3});
         CHECK(p.budget == 1 && p.quota[0] == 0 && p.quota[1] == 1);
-        CHECK(near(p.stop, .3 * 2.9 / 1.6));
+        CHECK(near(p.stop, .3 * 2.9 / 1.3));
     }
     {   // Skipped future positions are estimated and can recover.
         AdaptiveSlot slot;
@@ -106,6 +106,22 @@ int main() {
         CHECK(model.price(5, 8, 3, 0, 4).draft_step_ms > parallel.draft_step_ms);
     }
 
+    {   // A weak prior can give a slot zero predicted drafts. A new
+        // high-confidence prefix can still borrow unused physical rows.
+        AdaptiveSlot slot;
+        slot.drafted = 5;
+        AdaptiveVerification batch;
+        batch.add(0, slot, 5, {});
+        const auto p = batch.plan(1, 5, 16, {4, .7, .8});
+        CHECK(p.budget == 0 && p.capacity[0] == 5);
+        float high[5] = {8, 8, 8, 8, 8};
+        slot.row_price = p.row_price;
+        CHECK(slot.collect(high, 5, population) == 5);
+        AdaptiveVerification next;
+        next.add(0, slot, 5, population);
+        CHECK(next.plan(1, 5, 16, {4, .7, .8}).budget == 5);
+    }
+
     // A separate oracle enumerates every legal per-request prefix and all
     // row limits. This covers ties, zero interest and unequal capacities.
     std::mt19937 rng(2701);
@@ -127,25 +143,30 @@ int main() {
             batch.add(i, slot, cap[i], population);
         }
         const auto p = batch.plan(n, 3, rows, c);
-        auto rate = [&](int k, double expected) {
-            return expected / (c.fixed_ms + 3 * c.draft_step_ms + (k + n) * c.row_ms);
+        auto rate = [&](int k, int h, double expected) {
+            return expected / (c.fixed_ms + h * c.draft_step_ms + (k + n) * c.row_ms);
         };
         double best = 0;
-        auto visit = [&](auto&& self, int i, int k, double expected) -> void {
-            if (i == n) { best = std::max(best, rate(k, expected)); return; }
+        auto visit = [&](auto&& self, int i, int k, int h, double expected) -> void {
+            if (i == n) { best = std::max(best, rate(k, h, expected)); return; }
             for (int j = 0; j <= cap[i] && n + k + j <= rows; ++j)
-                self(self, i + 1, k + j, expected + value[i][j]);
+                self(self, i + 1, k + j, std::max(h, j), expected + value[i][j]);
         };
-        visit(visit, 0, 0, n);
+        visit(visit, 0, 0, 1, n);
         double expected = n;
-        int used = 0;
+        int used = 0, horizon = 1, total = 0, room = 0;
         for (int i = 0; i < n; ++i) {
             CHECK(p.quota[i] >= 0 && p.quota[i] <= cap[i]);
+            CHECK(p.capacity[i] >= p.quota[i] && p.capacity[i] <= cap[i]);
+            total += cap[i];
+            room += p.capacity[i];
             used += p.quota[i];
+            horizon = std::max(horizon, p.quota[i]);
             expected += value[i][p.quota[i]];
         }
         CHECK(used == p.budget && used + n <= rows);
-        CHECK(near(rate(used, expected), best));
+        CHECK(room == std::min(rows - n, total));
+        CHECK(near(rate(used, horizon, expected), best));
         CHECK(near(p.row_price, best * c.row_ms));
     }
     std::puts("adaptive verification: vLLM fixtures and 20000 exhaustive prefix comparisons passed");

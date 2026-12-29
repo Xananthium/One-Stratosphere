@@ -13,6 +13,7 @@ struct DraftBudget {
     int budget = -1;  // negative disables adaptive stopping for this slot
     float threshold = 0;
     spec::AcceptanceFit fit;
+    float row_price = 0;  // minimum gain to pay for a verifier row
 };
 
 struct DraftProgress {

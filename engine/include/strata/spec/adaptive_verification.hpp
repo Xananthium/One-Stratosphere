@@ -130,13 +130,14 @@ struct DraftPlan {
     int budget = 0;
     float stop = 0, row_price = 0;
     int quota[kernels::kWindowMaxT]{};
+    int capacity[kernels::kWindowMaxT]{};
 };
 
 // vLLM get_num_tokens and assign_draft_token_budget. Rank cumulative
 // probabilities globally with stable request-major ties. One controller
 // prices the whole verdict before any of its next samples are drawn.
 class AdaptiveVerification {
-    struct Candidate { double survival; int request; };
+    struct Candidate { double survival; int request, depth; };
     static constexpr int max_rows = kernels::kWindowMaxT;
     Candidate scores[max_rows * K_MAX];
     int size = 0;
@@ -145,28 +146,55 @@ public:
         double survival = 1;
         for (int j = 0; j < capacity; ++j) {
             survival *= slot.forecast(j, population);
-            scores[size++] = {survival, request};
+            scores[size++] = {survival, request, j + 1};
         }
     }
 
     DraftPlan plan(int requests, int max_depth, int rows, DraftCosts cost) {
         std::sort(scores, scores + size, [](Candidate a, Candidate b) {
-            return a.survival == b.survival ? a.request < b.request : a.survival > b.survival;
+            if (a.survival != b.survival) return a.survival > b.survival;
+            return a.request == b.request ? a.depth < b.depth : a.request < b.request;
         });
         const int limit = std::min(size, rows - requests);
-        const double fixed = cost.fixed_ms + cost.draft_step_ms * max_depth;
-        double expected = requests;
-        double best = expected / (fixed + requests * cost.row_ms);
+        // One draft step is already needed to catch up the MTP ring.
+        // Extra steps cost time only when the tile reaches that depth.
+        // Optimize vLLM's acceptance/time ratio at every possible depth.
         DraftPlan result;
-        for (int k = 1; k <= limit; ++k) {
-            expected += scores[k - 1].survival;
-            const double rate = expected / (fixed + (requests + k) * cost.row_ms);
-            if (rate > best) {
-                best = rate;
-                result.budget = k;
+        int horizon = 1;
+        double best = requests / (cost.fixed_ms + requests * cost.row_ms + cost.draft_step_ms);
+        for (int h = cost.draft_step_ms > 0 ? 1 : max_depth; h <= max_depth; ++h) {
+            double expected = requests;
+            const double fixed = cost.fixed_ms + cost.draft_step_ms * h;
+            for (int i = 0, k = 0; i < size && k < limit; ++i) {
+                if (scores[i].depth > h) continue;
+                expected += scores[i].survival;
+                ++k;
+                const double rate = expected / (fixed + (requests + k) * cost.row_ms);
+                if (rate > best) {
+                    best = rate;
+                    horizon = h;
+                    result.budget = k;
+                }
             }
         }
-        for (int i = 0; i < result.budget; ++i) ++result.quota[scores[i].request];
+        // Refill any unused physical capacity. A cheap previous step can
+        // predict a small budget, yet the next token may be almost certain.
+        // The graph rechecks the price against those fresh confidences.
+        for (int i = 0, k = 0; i < size; ++i) {
+            const auto& score = scores[i];
+            if (score.depth <= horizon && k < result.budget) {
+                ++result.quota[score.request];
+                ++k;
+            }
+        }
+        std::copy_n(result.quota, max_rows, result.capacity);
+        for (int i = 0, spare = limit - result.budget; spare && i < size; ++i) {
+            const auto& score = scores[i];
+            if (score.depth > result.capacity[score.request]) {
+                ++result.capacity[score.request];
+                --spare;
+            }
+        }
         result.stop = float(best * cost.draft_step_ms);
         // For affine costs the next draft pays iff its survival exceeds
         // best * row_ms. Freeze this price across the asynchronous launch.

@@ -5209,7 +5209,11 @@ int main(int argc, char** argv) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    // The native scheduler can also borrow these two private rows. Keep
+    // the group reservation at the requested width, even without lookup.
+    const int explicit_mtp_rows = o.mtp_max_t;
+    const bool native_extra = o.serve && o.batch > 1 && !o.layer_split.empty() && !o.mtp.empty() && o.draft != "dflash2";
+    if ((o.suffix_draft > 0 || native_extra) && o.spec >= 2 && !explicit_mtp_rows) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     }
@@ -17165,9 +17169,14 @@ int main(int argc, char** argv) {
         auto prefill_budget = [&] { return o.prefill_chunk * n_pipe; };
         const bool continuous_images = continuous && o.vision && mrope_slot_n > 0 &&
                                        !mrope_region_skip_env() && (!batch_mtp || piped_mtp);
+        const bool adaptive_mtp = continuous && piped_mtp && sample_chains && mtp_batch.width() && ver.deferred_commit_on();
+        const int lease_rows = piped_mtp ? (o.batch / o.batch_groups) * pm_slot_rows() : 0;
+        const int max_chain = adaptive_mtp ? strata::program::batch_groups::adaptive_drafts(
+            slot_mtp.front()->max_t(), explicit_mtp_rows, strata::kernels::kVerifyNarrowT, lease_rows) : pm_drafts;
+        if (adaptive_mtp)
+            for (auto& d : slot_mtp) d->set_max_drafts(max_chain);
         if (piped_mtp)
-            std::printf("INFO batch_mtp=1 batch_mtp_drafts=%d verify_rows=%d\n", pm_drafts,
-                        (o.batch / o.batch_groups) * pm_slot_rows());
+            std::printf("INFO batch_mtp=1 batch_mtp_drafts=%d verify_rows=%d\n", max_chain, lease_rows);
         if (continuous)
             std::printf("INFO continuous=1 unified=%d continuous_images=%d prefill_budget=%lld\n",
                         (int) piped_mtp, (int) continuous_images, (long long) prefill_budget());
@@ -17611,10 +17620,11 @@ int main(int argc, char** argv) {
             auto r = stats.report();
             if (r.offered)
                 std::fprintf(stderr, "strata batch: slot %d native MTP: %lld of %lld drafts accepted, "
-                                     "max depth %d, peak verifier rows %d, windows %lld, by_position=%s sampled_drafts=%lld trimmed_drafts=%lld adaptive=%lld priced_out=%lld\n",
+                                     "max depth %d, peak verifier rows %d, windows %lld, by_position=%s sampled_drafts=%lld trimmed_drafts=%lld adaptive=%lld priced_out=%lld row_price=%.3f slope=%.3f b0=%.3f b1=%.3f\n",
                              b, (long long)r.accepted, (long long)r.offered, r.depth, stats.peak_rows,
                              (long long)r.windows, r.positions.c_str(), (long long)bs[b].sampled_drafts, (long long)bs[b].trimmed_drafts,
-                             (long long)bs[b].adaptive_rounds, (long long)bs[b].price_trimmed);
+                             (long long)bs[b].adaptive_rounds, (long long)bs[b].price_trimmed, bs[b].av.row_price,
+                             bs[b].av.fit.slope, bs[b].av.fit.bias[0], bs[b].av.fit.bias[1]);
             return r;
         };
         // STRATA_SPEC_LANES: lane j's drafter holds its slot's conversation's draft K/V for the cells below lane_dk[j]
@@ -17745,7 +17755,7 @@ int main(int argc, char** argv) {
         // Most reads map by slice. A rolling read maps its input before the first handoff.
         namespace skv = strata::program::slot_kv;
         const bool skv_demand = paged_slots && piped && !lanes_on;
-        const int step_width = piped_mtp ? pm_slot_rows() : 1;
+        const int step_width = piped_mtp ? std::max(pm_slot_rows(), max_chain + 1) : 1;
         auto skv_target = [&](int64_t prompt, int64_t output) {
             return skv_demand ? skv::reserve(prompt, output, step_width, o.max_context)
                               : skv::target(prompt, output, o.max_context);
@@ -18747,7 +18757,7 @@ int main(int argc, char** argv) {
         // token and that slot's own proposals), so any number of slots per group drafts - and every stage saves the rows
         // their commit replays
         const int pmtp_rows_per_slot = pm_slot_rows();             // the slot's token + its drafts
-        const int pmtp_rows_per_group = GS * pmtp_rows_per_slot;    // the group's slots
+        const int pmtp_rows_per_group = lease_rows;  // per-stage span reserved for this group
         const bool pmtp = piped && piped_mtp && ver.deferred_commit_on() &&
                           pmtp_rows_per_group <= batch_max_t();
         // These groups share a fixed residency map from their first launch
@@ -18806,7 +18816,6 @@ int main(int argc, char** argv) {
             int peak = 0;
         } packing;
         const bool unified = continuous && pmtp;
-        const bool adaptive_mtp = unified && sample_chains && mtp_batch.width();
         strata::spec::OnlineAcceptanceEstimator acceptance;
         strata::spec::ConfidenceHistory population;
         strata::spec::PipelineCosts pricing;
@@ -19440,7 +19449,8 @@ int main(int argc, char** argv) {
             const int dr = pmtp_poll_draft(b, false);
             if (dr < 0) return -1;
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                sl.av.adaptive ? max_chain : pmtp_rows_per_slot - 1,
+                std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
                                                           o.max_context - sl.p - 2)));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
@@ -19754,11 +19764,12 @@ int main(int argc, char** argv) {
                 // The next read, a cached finish and a last single-token window
                 // need the kept KV only. Unbatched backends still run one step.
                 const int minimum = mtp_batch.width() ? 0 : 1;
-                r.depth = sl.active && !sl.rd_on
-                    ? (int)std::max<int64_t>(minimum, std::min<int64_t>({pm_drafts, o.max_context - sl.p,
-                        strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1})) : minimum;
-                if (r.depth) stage_draft_sampling(blk.b, sl);
-                sl.av.adaptive = adaptive_mtp && r.depth && r.slot->coupled() && !sl.spec_min_p_set;
+                const int64_t room = sl.active && !sl.rd_on
+                    ? std::min<int64_t>(o.max_context - sl.p, strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1)
+                    : 0;
+                if (room > 0 || minimum) stage_draft_sampling(blk.b, sl);
+                sl.av.adaptive = adaptive_mtp && room > 0 && r.slot->coupled() && !sl.spec_min_p_set;
+                r.depth = (int)std::clamp<int64_t>(room, minimum, sl.av.adaptive ? max_chain : pm_drafts);
                 r.min_p = sl.av.adaptive ? 0.0f : (float)sl.spec_min_p;
                 if (sl.av.adaptive) {
                     ++sl.adaptive_rounds;
@@ -19774,10 +19785,11 @@ int main(int argc, char** argv) {
                 int live = 0;
                 for (const auto& s : bs) live += s.active && !s.stop && !s.rd_on;
                 const auto costs = pricing.price(n_adaptive, live, n_pipe, kv, mtp_batch.width());
-                const auto plan = verification.plan(n_adaptive, pm_drafts, pmtp_rows_per_group, costs);
+                const auto plan = verification.plan(n_adaptive, max_chain, pmtp_rows_per_group, costs);
                 for (int i = 0; i < n_drafts; ++i) if (adaptive[i]) {
-                    drafts[i].draft_budget = plan.quota[i];
+                    drafts[i].draft_budget = plan.capacity[i];
                     drafts[i].draft_stop = plan.stop / n_adaptive;
+                    drafts[i].row_price = plan.row_price;
                     adaptive[i]->row_price = plan.row_price;
                 }
             }

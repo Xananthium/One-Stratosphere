@@ -690,6 +690,40 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
     }
 }
 
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+// Adapted from vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py
+// (_local_max_sumexp_kernel and _predict_kernel) at
+// cfafcf14164b6e54868c8fe9164c90e72509705d. The split sampler already has
+// the penalized logits and one maximum per warp. Reuse both before any
+// truncation, excluding exactly one winning id even for tied maxima.
+__device__ __forceinline__ void draft_partial(const float* logits, const int2 lists[][kSelMax],
+                                               int base, float temperature, int2* out) {
+    float peak = __int_as_float(lists[0][0].y);
+    int id = lists[0][0].x;
+#pragma unroll
+    for (int w = 1; w < kSplitWarps; ++w)
+        take_first(peak, id, __int_as_float(lists[w][0].y), lists[w][0].x);
+    const float inv = temperature > 0 ? 1.0f / temperature : 1.0f;
+    peak = __fmul_rn(peak, inv);
+    // Empty (-inf) blocks have no mass. A NaN ignored by top-k must
+    // propagate through this sum, including in an otherwise empty block.
+    const float shift = peak == -INFINITY ? 0.0f : peak;
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < kSplitPerLane; ++j)
+        if (base + 32 * j != id) sum += __expf(__fmul_rn(logits[j], inv) - shift);
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(kFullMask, sum, d);
+    __shared__ float sums[kSplitWarps];
+    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        static_assert(kSplitWarps == 4);
+        const float tail = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+        *out = make_int2(__float_as_int(peak), __float_as_int(tail));
+    }
+}
+
 /// **SPLIT STAGE 1: THE top_k OF EACH 4,096-LOGIT BLOCK.**  Grid (blocks per row, rows), 128 threads.  Each warp
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
 /// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
@@ -700,12 +734,14 @@ __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                           int history_len, SamplerParams p, int k, int n_blocks, int2* __restrict__ cand,
                           const BatchSampleRow* rows = nullptr, const SamplerParams* draft = nullptr,
-                          const MtpRow* slots = nullptr) {
+                          const MtpRow* slots = nullptr, const DraftProgress* progress = nullptr,
+                          float tscale = 1.0f) {
     const int t = blockIdx.y;
     if constexpr (Mtp) {
         const auto& slot = slots[t];
         if (!slot.params || slot.j >= slot.depth) return;
         draft = slot.params;
+        progress = &slot.draft;
         cand = static_cast<int2*>(slot.candidates);
     }
     if constexpr (Batch) {
@@ -793,6 +829,10 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
     __syncthreads();
+    if constexpr (Draft) {
+        if (progress && progress->plan.budget >= 0)
+            draft_partial(s, wl, base, draft->temperature * tscale, cand + n_blocks * kSelMax + blockIdx.x);
+    }
     if (warp == 0) {
         // Different requests can have different k. Keep a fixed row stride,
         // packing only the requested candidates within that row.
@@ -972,19 +1012,24 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     return n_keep;
 }
 
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-// Adapted from vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py,
-// cfafcf14164b6e54868c8fe9164c90e72509705d. The sampler already normalized
-// the sparse, temperature-scaled q. Sum q except for exactly one maximum:
-// tail / top equals the shifted complement sumexp, even if top rounds to 1.
-// Using the drawn entry here would condition verification on the draw.
-__device__ void score_draft(DraftProgress& draft, float* features, int j, float top, float tail) {
+// vLLM _predict_kernel. Rescale each partial to the global maximum and
+// restore every other block's excluded maximum. Never subtract from the
+// normalized top probability: its complement can be much smaller than 1 ulp.
+__device__ void score_draft(DraftProgress& draft, float* features, int j, const int2* partials,
+                            int blocks, float temperature, float peak, int winner) {
+    const float inv = temperature > 0 ? 1.0f / temperature : 1.0f;
+    peak = __fmul_rn(peak, inv);
+    float tail = 0;
+    for (int b = threadIdx.x; b < blocks; b += 32) {
+        const int2 part = partials[b];
+        const float scale = __expf(__int_as_float(part.x) - peak);
+        tail += __int_as_float(part.y) * scale + (b == winner / kSplitBlockSpan ? 0.0f : scale);
+    }
     for (int d = 16; d; d >>= 1) tail += __shfl_down_sync(kFullMask, tail, d);
     if (threadIdx.x != 0) return;
     constexpr float limit = spec::AcceptanceFit::max_log_odds;
-    const bool valid = top > 0.0f && isfinite(top) && isfinite(tail);
-    const float x = valid ? fminf(limit, fmaxf(-limit, -logf(tail / top))) : __int_as_float(0x7fc00000);
+    const bool valid = isfinite(peak) && isfinite(tail);
+    const float x = valid ? fminf(limit, fmaxf(-limit, -logf(tail))) : __int_as_float(0x7fc00000);
     if (features) features[j] = x;
     const auto& fit = draft.plan.fit;
     const float p = valid ? 1.0f / (1.0f + expf(-(fit.slope * x + fit.bias[j]))) : 0.0f;
@@ -1036,6 +1081,9 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv,
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    if (draft && draft->plan.budget >= 0)
+        score_draft(*draft, features, j, cand + n_blocks * kSelMax, n_blocks,
+                    p.temperature, sel_logit[0], sel_ids[0]);
     int n_keep = 1;
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax as a point mass
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
@@ -1058,22 +1106,17 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv,
         __syncwarp();
     }
     // q's list in token ids (the subset's index mapped back), -1 after the last entry
-    float tail = 0;
     for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
         if (i < n_keep) {
             const int s = sel_ids[i];
             qrow[i] = sub_to_id != nullptr ? sub_to_id[s] : s;
-            const float q = (float) ex[i];
-            ((float*) qrow)[strata::core::kSpecQEntries + i] = q;
-            if (i) tail += q;
+            ((float*) qrow)[strata::core::kSpecQEntries + i] = (float) ex[i];
         } else {
             qrow[i] = -1;
             ((float*) qrow)[strata::core::kSpecQEntries + i] = 0.0f;
         }
     }
     __syncwarp();
-    if (draft && draft->plan.budget >= 0)
-        score_draft(*draft, features, j, n_keep ? (float) ex[0] : 0.0f, tail);
     if (lane == 0) {
         const int s = sel_ids[pick[0]];
         const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
@@ -1426,7 +1469,8 @@ __global__ void continue_draft(cudaGraphConditionalHandle handle, const float* c
         more = step > 0 && draft->drafted == step && budget > 0;
         if (more) {
             const float predicted = draft->survival[step - 1] * draft->confidence;
-            const float gain = step < budget || isnan(predicted) ? predicted : 0.0f;
+            const float delta = predicted - (step < budget ? fmaxf(0.0f, draft->plan.row_price) : 1.0f);
+            const float gain = delta < 0.0f ? 0.0f : delta;
             more = !(gain < draft->plan.threshold);
         }
     } else {
@@ -1506,7 +1550,9 @@ void coupled_check(const char* what) {
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
-    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2);
+    // Leave the sparse candidates packed as before. The trailing int2 per
+    // block stores the full-vocabulary maximum and excluded sumexp.
+    return (size_t) coupled_blocks(nv) * (kSelMax + 1) * sizeof(int2);
 }
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
@@ -1597,7 +1643,7 @@ void mtp_sample(MtpRow* rows, int n, float* logits, int nv, const int32_t* vocab
     coupled_penalize_kernel<true><<<n, 1024, ((nv + 31) / 32) * sizeof(unsigned), stream>>>(
         logits, nv, inverse, full_vocab, nullptr, nullptr, cap, 0, rows);
     sampler_split_part_kernel<false, true, true><<<dim3(blocks, n), kSplitWarps * 32, 0, stream>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, 0, blocks, nullptr, nullptr, nullptr, rows);
+        logits, nv, nullptr, 0, SamplerParams{}, 0, blocks, nullptr, nullptr, nullptr, rows, nullptr, scale);
     spec_draft_merge_kernel<true><<<n, 32, 0, stream>>>(
         nullptr, blocks, nv, nullptr, steps, vocab, nullptr, cap, 0, ids, probabilities, nullptr, gate_pick, scale, rows);
     coupled_check("mtp_sample");
@@ -1618,7 +1664,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("spec_penalize");
     sampler_split_part_kernel<false, true><<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, 0, n_blocks, (int2*) scratch, nullptr, params);
+        logits, nv, nullptr, 0, SamplerParams{}, 0, n_blocks, (int2*) scratch, nullptr, params, nullptr, draft, tscale);
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,

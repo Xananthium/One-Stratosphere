@@ -38,6 +38,24 @@ int main() {
     check(bg::drafts_per_slot(3, 4, 8, 8) == 1, "narrow verifier");
     check(bg::drafts_per_slot(8, 1, 8, 16) == 7, "private chain remains narrow");
     check(bg::drafts_per_slot(3, 9, 8, 16) == 0, "a proposal must fit beside every current token");
+    check(bg::adaptive_drafts(6, 0, 8, 16) == 5, "six prepared rows support five adaptive drafts");
+    check(bg::adaptive_drafts(6, 4, 8, 16) == 3, "explicit MTP width remains binding");
+    check(bg::adaptive_drafts(6, 0, 8, 4) == 3, "the packet must fit a whole group");
+    check(bg::adaptive_drafts(16, 0, 8, 16) == 7, "the draft head uses narrow chains");
+    {
+        // Two full six-row chains leave room for two short ones. A
+        // later chain which cannot fit is first on the next lease.
+        strata::program::ReadyBatch q(6);
+        strata::program::ReadyBatch::Request out[6]{};
+        constexpr int packets[] = {6, 6, 6, 2, 2, 6};
+        auto width = [&](int i, int remaining) {
+            return packets[i] <= remaining ? packets[i] : strata::program::ReadyBatch::defer;
+        };
+        check(q.plan(out, 16, 0, INT64_MAX, width) == 4 && out[2].slot == 3 && out[3].slot == 4,
+              "short packets fill gaps without truncating sampled chains");
+        check(q.plan(out, 16, 1, INT64_MAX, width) == 2 && out[0].slot == 2 && out[1].slot == 5,
+              "a five-draft slot deferred from a full lease is first in the next one");
+    }
     {
         auto i = in(16, 2);
         i.batch_mtp = true;

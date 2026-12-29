@@ -107,8 +107,8 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 // q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the
 // drafter's mapped host memory; host-readable once the stream has synced).  *out_prob is q's top probability, or the
 // drawn token's own when gate_pick (what --spec-min-p gates a further draft on).
-// With an active draft budget, also publish logit(max q) in features[j] and
-// update draft on device for the next conditional node.
+// With an active draft budget, publish top log-odds before candidate
+// truncation in features[j] and update draft for the next conditional node.
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale,
