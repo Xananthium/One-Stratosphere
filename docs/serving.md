@@ -84,6 +84,42 @@ to `"0"` and restart to disable it. The engine reports actual calls under
 `two-pass QSA select` on supported CUDA prompt paths. A short request may
 never produce this line. See the [paired measurements](benchmarks.md#two-pass-prompt-selection).
 
+#### Reusing candidates and screening key pages
+
+On CUDA SM 80 and later, two independent options build on two-pass
+selection. Both default to off. For a full-batch profile like the
+[synthetic run](benchmarks.md#compact-selection-and-page-screening), use
+
+```json
+{
+  "STRATA_SELECT_TWO_PASS": "1",
+  "STRATA_SELECT_TWO_PASS_MIN": "8192",
+  "STRATA_SELECT_TWO_PASS_MIN_BATCHES": "8",
+  "STRATA_SELECT_COMPACT": "1",
+  "STRATA_SELECT_GEOMETRY": "1"
+}
+```
+
+Compact selection carries only possible winners into the final weighted
+top-k. It reuses the output row, then emits cells in ascending order.
+Full rescoring sends the affected tile to the regular wide selector.
+This path needs space for 2,049 output IDs per query and a score stride
+of at most 65,600 blocks. Larger capacities retain regular selection.
+
+Geometry scores one anchor per 32 complete keys. For each query it
+bounds how much any key can improve on the anchor. It skips the shared
+key load only when every live query in the tile proves the page strictly
+below its own cutoff. Ties stay eligible. A partial page still gets
+scored. If fewer than one in eight page tiles can be skipped, the next
+batches in that layer and slice bypass the screen. Every new slice or
+layer gets a fresh decision. Page data shares the prefill scratch space.
+If it cannot fit, the original scorer runs.
+
+The engine reports compact finalist counts and separate counts of
+query pages ruled out and entire page tiles skipped. Checked-score
+counts apply only with the diagnostic comparison enabled. No extra
+host synchronization is needed for the page vote.
+
 ### How each stream earns another draft
 
 Suppose four streams need their current token plus 5, 3, 2 and 2 drafts.

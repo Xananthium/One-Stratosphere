@@ -427,6 +427,32 @@ void test_rule() {
     }
 }
 
+// Only complete pages enter the screen. Optional scratch follows the existing 16-query tile flags.
+void test_geometry_layout() {
+    CHECK(!tp::geometry_supported(1023), "fewer than 32 witness pages");
+    CHECK(!tp::geometry_supported(65568), "more than four pages per screen thread");
+    for (int blocks : {1024, 1025, 1055, 1056, 65536, 65567}) {
+        CHECK(tp::geometry_supported(blocks), "screen should support %d blocks", blocks);
+        const uint64_t pages = blocks / 32;
+        for (int nq : {1, 16, 17, 256, 1025, 4096}) {
+            const auto plain = tp::layout(nq, blocks);
+            const auto geo = tp::layout(nq, blocks, true);
+            CHECK(!plain.groups && !plain.anchors && !plain.state, "default layout reserved geometry scratch");
+            CHECK(geo.kn == plain.kn && geo.qc == plain.qc && geo.mode == plain.mode && geo.cnt == plain.cnt &&
+                  geo.ids == plain.ids && geo.tiles == plain.tiles && geo.groups == plain.total,
+                  "geometry changed two-pass offsets for %d queries, %d blocks", nq, blocks);
+            auto check_span = [&](uint64_t start, uint64_t bytes, uint64_t end, const char* name) {
+                CHECK(end % 256 == 0 && end >= start + bytes && end < start + bytes + 256,
+                      "wrong %s space for %d queries, %d blocks", name, nq, blocks);
+            };
+            check_span(plain.tiles, (nq + 15) / 16 * sizeof(int32_t), plain.total, "tile flag");
+            check_span(geo.groups, pages * 4 * sizeof(float), geo.anchors, "group");
+            check_span(geo.anchors, pages * nq * sizeof(float), geo.state, "anchor");
+            check_span(geo.state, 2 * sizeof(int32_t), geo.total, "screen state");
+        }
+    }
+}
+
 // Compare the constant-time decision with counting qualifying batches within each conversation.
 // A merged neighbor may cross the threshold at a different offset, or have no eligible rows.
 void test_eligible_rows() {
@@ -457,6 +483,7 @@ void test_eligible_rows() {
 }  // namespace
 
 int main() {
+    test_geometry_layout();
     test_eligible_rows();
     test_tf32();
     test_bound();

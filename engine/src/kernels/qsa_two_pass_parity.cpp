@@ -5,10 +5,12 @@
 // bit, and every kept single-pass score must lie inside its bound (qsa_two_pass_check's counters).  Then, for the
 // larger cases, the time of each scorer (one synthetic run, not a benchmark).  Needs CUDA sm_80+ (77 = skipped
 // otherwise, and on HIP).  The paged cases compare fragmented slot storage against the same keys in logical order.
+// With STRATA_SELECT_GEOMETRY=1, clustered pages must actually skip work and ties must survive the page test.
 #include "strata/core/slot_blocks.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
+#include "strata/kernels/qsa_two_pass_status.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,9 +34,9 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kTied, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kTied, kCluster, kVeto, kEqual, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys", "three repeated keys"};
+                                 "duplicate keys", "three repeated keys", "clustered pages", "one query veto", "all equal"};
 
 struct Case { int64_t ctx, queries; Kind kind; bool time; bool paged = false; };
 
@@ -49,6 +51,9 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
     std::vector<float> pooled((size_t) (max_blocks * D)), dead((size_t) D), q((size_t) (nq * H * D));
+    const bool clustered = c.kind == kCluster || c.kind == kVeto;
+    std::vector<float> axis((size_t) D);
+    if (clustered) for (auto& v : axis) v = nd(rng);
     auto unit = [&](float* v, int n, float norm) {
         double ss = 0;
         for (int i = 0; i < n; ++i) ss += (double) v[i] * v[i];
@@ -65,6 +70,14 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
                 unit(ck_, (int) D, std::sqrt((float) D));
                 for (int i = 0; i < D; ++i) kb[i] += 0.25f * ck_[i];
             }
+        } else if (clustered) {
+            // Shift the two strong directions each 32 pages so every residue has witnesses for both.
+            // Vary strength by page to keep the band narrow, and perturb keys within each page.
+            const int64_t page = b / 32, phase = (page + page / 32) % 8;
+            const float gain = (1.f + (float) page / 1024.f) * (phase == 0 ? 1.f : phase == 1 ? -1.f : 0.1f);
+            for (int i = 0; i < D; ++i) kb[i] = gain * axis[i] + 0.001f * nd(rng);
+        } else if (c.kind == kEqual) {
+            std::fill_n(kb, D, 1.f);
         } else if (c.kind == kNear && b > 0 && coin(rng) < 5) {   // half the keys a hair from the one before
             for (int i = 0; i < D; ++i) kb[i] = kb[i - D] * (1.0f + 1e-6f * nd(rng));
         } else if (c.kind == kTied && b >= 3) {   // more ties at the cut-off than fit in the re-score lists
@@ -80,7 +93,7 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
             }
         }
     }
-    for (auto& v : dead) v = nd(rng);
+    for (auto& v : dead) v = c.kind == kEqual ? 1.f : nd(rng);
     for (int64_t i = 0; i < nq; ++i)
         for (int64_t h = 0; h < H; ++h) {
             float* qh = q.data() + (i * H + h) * D;
@@ -91,6 +104,14 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
                     for (int j = 0; j < D; ++j) qh[j] += 0.5f * kb[j];
                 }
                 unit(qh, (int) D, std::sqrt((float) D));
+            } else if (clustered) {
+                // Alternate preferred directions by tile. In the veto case only row 15 of tile 0
+                // needs the strongly negative pages, so a vote missing that row changes its top-k.
+                const bool reverse = (i / 16) % 2 || (c.kind == kVeto && i == 15);
+                const float scale = (reverse ? -1.f : 1.f) * (h == 3 ? -0.25f : 1.f);
+                for (int j = 0; j < D; ++j) qh[j] = scale * axis[j] + 0.01f * nd(rng);
+            } else if (c.kind == kEqual) {
+                std::fill_n(qh, D, 1.f);
             } else {
                 for (int j = 0; j < D; ++j) {
                     if (c.kind == kWide) qh[j] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
@@ -152,11 +173,10 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     unsigned long long st0[tp::kStatCount];
     k::qsa_two_pass_stats(st0, true, nullptr);   // zero the counters
     if (!k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
-        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active)) {
+        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active, two_ids, cap)) {
         std::fprintf(stderr, "FAIL: the two-pass scorer did not run (ctx %lld)\n", (long long) c.ctx);
         return false;
     }
-    k::qsa_block_topk(two, dt, nq, max_blocks, cap, s, two_ids, nullptr, active);
     k::qsa_two_pass_check(two, two_ids, ref, ref_ids, dt, nq, nq_cap, max_blocks, cap, scratch, nullptr);
     ck(cudaDeviceSynchronize());
     unsigned long long st[tp::kStatCount];
@@ -172,7 +192,20 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
         compared += w;
         if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap)) ++bad_q;
     }
-    const bool ok = bad_q == 0 && st[tp::kChkIdQueries] == 0 && st[tp::kChkRescoredDiff] == 0 && st[tp::kChkKeptOut] == 0 &&
+    const bool geometry = tp::requested_from(std::getenv("STRATA_SELECT_GEOMETRY"));
+    const bool compact = tp::requested_from(std::getenv("STRATA_SELECT_COMPACT")) && !std::getenv("STRATA_TOPK_OLD");
+    bool geo_ok = st[tp::kChkGeoBad] == 0 && st[tp::kGeoReject] <= st[tp::kGeoEligible];
+    if (compact && !st[tp::kStFullTiles] && st[tp::kStQueries])
+        geo_ok = geo_ok && st[tp::kFinalQueries] == st[tp::kStQueries] && st[tp::kFinalBlocks] > 0;
+    if (!compact || c.kind == kEqual) geo_ok = geo_ok && !st[tp::kFinalQueries];
+    if (!geometry || c.kind == kEqual)
+        geo_ok = geo_ok && st[tp::kGeoPages] == 0 && st[tp::kChkGeo] == 0;
+    if (geometry && clustered)  // A full re-score could hide a missed veto by overwriting the skipped scores.
+        geo_ok = geo_ok && st[tp::kGeoPages] > 0 && st[tp::kGeoReject] > 0 && st[tp::kChkGeo] > 0 && st[tp::kStFullTiles] == 0;
+    if (geometry && c.kind == kVeto)
+        geo_ok = geo_ok && st[tp::kGeoReject] > st[tp::kChkGeo] / 31;
+    const bool ok = geo_ok && bad_q == 0 && st[tp::kChkIdQueries] == 0 &&
+                    st[tp::kChkRescoredDiff] == 0 && st[tp::kChkKeptOut] == 0 &&
                     st[tp::kChkQueries] == (unsigned long long) nq;
     float ratio;
     const uint32_t rb = (uint32_t) st[tp::kChkRatioMax];
@@ -180,11 +213,12 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     const unsigned long long kept = st[tp::kStQueries] - st[tp::kStFull];
     std::printf("%s ctx=%7lld stride=%5lld queries=%3lld %-20s%s: ids %lld queries differ (%lld ids compared); scored "
                 "again %llu (%.1f per query), %llu of %llu scored-again blocks not bitwise; flagged %llu (%llu tiles in "
-                "full); kept %llu, outside the bound %llu, max |S1-S3|/eps %.4f\n",
+                "full); kept %llu, outside the bound %llu, max |S1-S3|/eps %.4f; skipped %llu page tiles, "
+                "%llu skipped scores checked, %llu invalid\n",
                 ok ? "ok  " : "FAIL", (long long) c.ctx, (long long) max_blocks, (long long) nq, kKindName[c.kind],
                 c.paged ? " (paged)" : "", (long long) bad_q, (long long) compared, st[tp::kStBand], kept ? (double) st[tp::kStBand] / kept : 0.0,
                 st[tp::kChkRescoredDiff], st[tp::kChkRescored], st[tp::kStFull], st[tp::kStFullTiles], st[tp::kChkKept],
-                st[tp::kChkKeptOut], (double) ratio);
+                st[tp::kChkKeptOut], (double) ratio, st[tp::kGeoPages], st[tp::kChkGeo], st[tp::kChkGeoBad]);
     if (ok && benchmark) {
         // Repeat the same synthetic batch. Both paths read the slot table and run top-k. Charge one
         // preparation of the key norms for a short slice or eight full batches sharing the same keys.
@@ -200,11 +234,10 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
                 for (int j = 0; j < batches; ++j) {
                     const bool scored = fast
                         ? k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch,
-                                                        sbytes, nullptr, active)
+                                                        sbytes, nullptr, active, two_ids, cap)
                         : k::qsa_block_scores_tc(keys, dd, dq, dt, nq, max_blocks, s, ref, nullptr, active);
                     if (!scored) std::exit(1);
-                    k::qsa_block_topk(fast ? two : ref, dt, nq, max_blocks, cap, s,
-                                      fast ? two_ids : ref_ids, nullptr, active);
+                    if (!fast) k::qsa_block_topk(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr, active);
                 }
             }
             ck(cudaEventRecord(stop));
@@ -222,8 +255,9 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
             times[1 - first][i] = trial(1 - first);
         }
         for (auto& row : times) std::sort(row, row + samples);
-        std::printf("paged ctx=%lld rows=%lld batches=%d median us/batch: 3xTF32 %.2f two-pass %.2f\n",
-                    (long long) c.ctx, (long long) nq, batches, times[0][samples / 2], times[1][samples / 2]);
+        std::printf("paged ctx=%lld rows=%lld batches=%d median us/batch: 3xTF32 %.2f two-pass %.2f%s\n",
+                    (long long) c.ctx, (long long) nq, batches, times[0][samples / 2], times[1][samples / 2],
+                    clustered ? " (clustered pages)" : "");
         ck(cudaEventDestroy(start)); ck(cudaEventDestroy(stop));
     }
     if (ok && c.time && stride > 0) {   // one synthetic observation of each scorer (the bench worker measures the engine)
@@ -280,6 +314,7 @@ int main(int argc, char** argv) {
         for (int ctx : {32768, 65536, 98304, 131072, 196608, 262144})
             for (int rows : {16, 64, 256})
                 if (!run({ctx, rows, kIndexer, false, true}, 65538, true)) return 1;
+        if (!run({262144, 256, kCluster, false, true}, 65538, true)) return 1;
         return 0;
     }
     const Case cases[] = {
@@ -290,6 +325,7 @@ int main(int argc, char** argv) {
         {262144, 256, kNormal, true},   {200003, 256, kSmall, false},  {65536, 256, kIndexer, true},
         // Cross a 128-cell slot boundary and end with a partial block and a partial query tile.
         {20615, 37, kIndexer, false, true}, {16519, 37, kTied, false, true},
+        {98304, 256, kCluster, false}, {131083, 37, kVeto, false, true}, {131083, 37, kEqual, false, true},
     };
     bool all = true;
     for (const int64_t stride : {(int64_t) 0, (int64_t) 65538})

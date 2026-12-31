@@ -190,6 +190,33 @@ cmake --build build --target qsa_two_pass_parity -j 4
 ./build/qsa_two_pass_parity --bench
 ```
 
+### Compact selection and page screening
+
+The same A40 protocol with 256 queries per batch, eight batches per
+group and both options enabled gave the following selector times.
+The two-pass column without either option comes from a separate run
+on the same card. The 3xTF32 column ran paired with the combined path.
+
+| History | Keys | 3xTF32 (µs) | Two-pass (µs) | Two-pass with compact and geometry (µs) |
+| ---: | --- | ---: | ---: | ---: |
+| 32,768 | Indexer-like | 352.46 | 419.77 | 320.66 |
+| 65,536 | Indexer-like | 626.73 | 637.67 | 468.43 |
+| 98,304 | Indexer-like | 958.83 | 915.54 | 620.03 |
+| 131,072 | Indexer-like | 1,292.05 | 1,188.22 | 766.82 |
+| 196,608 | Indexer-like | 1,927.21 | 1,691.67 | 1,047.10 |
+| 262,144 | Indexer-like | 2,561.81 | 2,185.13 | 1,318.33 |
+| 262,144 | Clustered | 2,534.13 | 2,092.74 | 718.48 |
+
+The clustered fixture deliberately aligns keys and queries. Dispersed
+keys can yield zero page skips while compact selection still cuts work.
+At 262,144 history, one 64-query batch took 1,097.62 µs with both options
+versus 656.30 µs for 3xTF32. Keep short batches on the original path.
+
+```sh
+STRATA_SELECT_COMPACT=1 STRATA_SELECT_GEOMETRY=1 build/qsa_two_pass_parity --bench
+ctest --test-dir build -R '^qsa_(two_pass|geometry|compact)_parity$' --output-on-failure
+```
+
 ## Repeat the runs
 
 Use an idle server with eight available slots and an empty prompt cache.

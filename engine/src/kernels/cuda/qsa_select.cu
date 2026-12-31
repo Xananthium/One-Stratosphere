@@ -860,7 +860,9 @@ __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query 
 template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+                                                               int64_t cap, int32_t* __restrict__ ids,
+                                                               const int* full_tiles = nullptr) {
+    if (full_tiles && !full_tiles[blockIdx.x / TC_QT]) return;
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
@@ -3546,22 +3548,32 @@ __global__ void __launch_bounds__(256) tp_keys_kernel(QsaKeys pooled, int64_t n_
     }
 }
 
+#include "qsa_geometry.cuh"
+
 // Pass 1: S1 = sum over the heads of relu(tf32(q) . tf32(k)), one MMA per step (block_scores_tc_kernel makes three).
 // Warp h is head h and keeps its 16 steps of A fragments in registers; a CTA is one 16-query tile (blockIdx.x, so the
 // CTAs that run together read the same keys) and TP1_ITER tiles of 32 blocks.  Blocks < n_bid only, as today; the
 // tail block is block_scores_tail_kernel's.  Also clears the tile flags the band kernel sets.
+enum class ScoreMode { Plain, Anchors, Screened };
+template<ScoreMode mode>
 __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ steps, int64_t nq,
                                                         int64_t max_blocks, int64_t reach, float* __restrict__ out,
-                                                        int* __restrict__ tiles) {
+                                                        int* __restrict__ tiles, Geo geo) {
+    constexpr bool anchors = mode == ScoreMode::Anchors;
+    const bool screen = mode != ScoreMode::Plain && geo.state->active;
+    if (anchors && !screen) return;
     __shared__ __align__(16) uint32_t sK[TC_NB * TC_KS];
     __shared__ float red[IDX_HEADS][TC_QT][TC_NB + 1];
     __shared__ int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
-    if (blockIdx.y == 0 && t == 0) tiles[blockIdx.x] = 0;
-    if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    if (!anchors && blockIdx.y == 0 && t == 0) tiles[blockIdx.x] = 0;
+    if (t < TC_QT) {
+        const int blocks = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+        s_nbid[t] = anchors ? blocks / TC_NB : blocks;
+    }
     uint32_t a[16][4];   // rows gid and gid + 8, k = 8s + tig and 8s + tig + 4 (the m16n8k8 A fragment)
     {
         const bool r0 = q0 + gid < nq, r1 = q0 + gid + 8 < nq;
@@ -3581,11 +3593,28 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
     for (int it = 0; it < TP1_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TP1_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
-        __syncthreads();                              // the previous tile's sK and red reads are done
+        // Finish using the preceding tile's shared storage before loading any keys. Every live
+        // query must certify the whole group. Preserve the anchor for both downstream samplers.
+        if (mode == ScoreMode::Screened && screen) {
+            const int group = (int) (b0 / TC_NB);
+            const bool veto = t < TC_QT && q0 + t < nq &&
+                (s_nbid[t] < b0 + TC_NB || !(geo.anchors[(q0 + t) * geo.pitch + group] >= 0.f));
+            if (!__syncthreads_or(veto)) {
+                if (!t) atomicAdd(&geo.state->skipped, 1);
+                for (int e = t; e < TC_QT * TC_NB; e += 128) {
+                    const int64_t qi = q0 + e / TC_NB;
+                    const int c = e % TC_NB;
+                    if (qi < nq) out[qi * max_blocks + b0 + c] = c ? -1.f : geo.anchors[qi * geo.pitch + group];
+                }
+                continue;
+            }
+        } else {
+            __syncthreads();
+        }
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled.row(b0 + r))[c];
+            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled.row((b0 + r) * (anchors ? TC_NB : 1)))[c];
             *reinterpret_cast<uint4*>(sK + r * TC_KS + c * 4) =
                 make_uint4(tf32_hi(v.x), tf32_hi(v.y), tf32_hi(v.z), tf32_hi(v.w));
         }
@@ -3687,6 +3716,8 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
     return prefix;
 }
 
+#include "qsa_finalists.cuh"
+
 // Per query: the blocks to score again.  1. the coefficients P, Q (qsa_two_pass.hpp) from the query's head norms;
 // 2. a candidate threshold F from every 32nd block (only when the blocks outnumber the list): the ks-th largest
 // sampled S1 - eps; 3. one read of every block: the candidates (S1 + eps >= F), the cells with S1 - eps >= F (at least
@@ -3700,19 +3731,29 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
                                                         const int32_t* __restrict__ steps, int64_t max_blocks,
                                                         const float2* __restrict__ kn, float2* __restrict__ qc,
                                                         int* __restrict__ mode, int* __restrict__ cnt,
-                                                        int* __restrict__ ids, int* __restrict__ tiles) {
+                                                        int* __restrict__ ids, int* __restrict__ tiles, GeoState* geometry,
+                                                        int32_t* selected, int64_t cap) {
     extern __shared__ __align__(16) uint32_t tp_sm[];
     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
     __shared__ int hist[256];
-    __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8];
+    __shared__ int s_misc[2], s_n, s_bad, s_final, s_wf[TPB_T / 32], s_cnt[8];
     __shared__ float s_e[TPB_T / 32], s_P, s_Q, s_E;
     __shared__ double s_hn[TPB_T / 32][2];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    if (qi == 0 && t == 0) atomicAdd(&g_tp_stats[tp::kStCalls], 1ull);
+    if (qi == 0 && t == 0) {
+        atomicAdd(&g_tp_stats[tp::kStCalls], 1ull);
+        if (geometry && geometry->active) {
+            atomicAdd(&g_tp_stats[tp::kGeoCalls], 1ull);
+            atomicAdd(&g_tp_stats[tp::kGeoPages], (unsigned long long) geometry->skipped);
+            // Stop paying for screens on dispersed keys. The next layer or slice starts fresh.
+            geometry->active = 8LL * geometry->skipped >= ((gridDim.x + TC_QT - 1) / TC_QT) * (n_bid / TC_NB);
+            geometry->skipped = 0;
+        }
+    }
     if (n_kv <= width) {                              // every cell is selected: qsa_block_topk reads no score
         if (t == 0) { mode[qi] = 0; atomicAdd(&g_tp_stats[tp::kStIdentity], 1ull); }
         return;
@@ -3728,7 +3769,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
             sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
         }
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
-        if (t == 0) { s_n = 0; s_bad = 0; }
+        if (t == 0) { s_n = 0; s_bad = 0; s_final = 0; }
         if (t < 8) s_cnt[t] = 0;
         __syncthreads();
         if (t == 0) {
@@ -3782,6 +3823,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
             if (b < n_bid) {
                 w = R;
                 s = sc[b];
+                if (s < 0.f) continue;  // geometrically excluded; the sample above reads only retained anchors
                 if (!tp_interval(s, kn[b], P, Q, lo, hi, e)) { bad = true; continue; }
             } else {
                 w = w_tail;
@@ -3821,10 +3863,15 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
         const float lo_b = fmaxf(__fsub_rd(T1, E), F), hi_b = __fadd_ru(T1, E);
         for (int i = t; i < n; i += TPB_T) {
             const int64_t b = c_blk[i];
-            if (b >= n_bid) continue;                 // the tail block holds today's score already
-            float lo, hi, e;
-            tp_interval(tp_key_float(c_key[i]), kn[b], P, Q, lo, hi, e);   // bounded in 3: the same result
-            if (hi >= lo_b && lo <= hi_b) {
+            float lo = tp_key_float(c_key[i]), hi = lo, e;
+            if (b < n_bid) tp_interval(lo, kn[b], P, Q, lo, hi, e);
+            // Only the true winners and the uncertain band can meet this lower bound. Keep
+            // ties, including the exact tail. Their IDs fit in the output row until selection.
+            if (selected && hi >= lo_b) {
+                const int p = atomicAdd(&s_final, 1);
+                if (p < TP_FINAL) selected[qi * cap + 1 + p] = (int32_t) b;
+            }
+            if (b < n_bid && hi >= lo_b && lo <= hi_b) {
                 const int r = (int) (b & 7);
                 const int p = atomicAdd(&s_cnt[r], 1);
                 if (p < tp::kResCap) ids[(qi * 8 + r) * tp::kResCap + p] = (int32_t) b;
@@ -3835,7 +3882,8 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
     if (t == 0) {
         int tot = 0, mx = 0;
         for (int r = 0; r < 8; ++r) { tot += s_cnt[r]; mx = max(mx, s_cnt[r]); }
-        if (mx > tp::kResCap) full = true;
+        if (mx > tp::kResCap || s_final > TP_FINAL) full = true;
+        if (selected && !full) selected[qi * cap] = s_final;
         atomicAdd(&g_tp_stats[tp::kStQueries], 1ull);
         atomicAdd(&g_tp_stats[tp::kStBlocks], (unsigned long long) n_bid);
         if (full) {
@@ -4033,13 +4081,13 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
                                                        const int* __restrict__ tiles) {
     extern __shared__ uint32_t tp_mark[];
     __shared__ unsigned long long s_acc[6];
-    __shared__ unsigned int s_ratio;
+    __shared__ unsigned int s_ratio, s_cutoff;
     const int t = threadIdx.x;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (t < 6) s_acc[t] = 0ull;
-    if (t == 0) s_ratio = 0u;
+    if (t == 0) { s_ratio = 0u; s_cutoff = 0x7f800000u; }
     const int64_t m = n_kv < width ? n_kv : width;
     unsigned long long dif = 0;
     for (int64_t j = t; j < m; j += 256) dif += ids[qi * cap + j] != ref_ids[qi * cap + j];
@@ -4049,6 +4097,14 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
     if (sparse) for (int64_t i = t; i < words; i += 256) tp_mark[i] = 0u;
     __syncthreads();
     atomicAdd(&s_acc[0], dif);
+    if (sparse && md == 1) {
+        float minimum = tp_inf();
+        for (int64_t i = t; i < m; i += 256) {
+            const int32_t id = ref_ids[qi * cap + i];
+            if (id >= 0 && id < n_kv) minimum = fminf(minimum, ref[qi * max_blocks + id / R]);
+        }
+        atomicMin(&s_cutoff, __float_as_uint(minimum));
+    }
     if (sparse && md == 1) {
         for (int r = 0; r < 8; ++r) {
             const int c = cnt[qi * 8 + r];
@@ -4063,13 +4119,16 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
         const float* s1 = scores + qi * max_blocks;
         const float* s3 = ref + qi * max_blocks;
         const float2 pq = md == 1 ? qc[qi] : make_float2(0.f, 0.f);
-        unsigned long long again = 0, again_dif = 0, kept = 0, kept_out = 0;
+        unsigned long long again = 0, again_dif = 0, kept = 0, kept_out = 0, pruned = 0, bad = 0;
         float ratio = 0.0f;
         for (int64_t b = t; b < nb; b += 256) {
             const bool exact = md == 2 || b == n_bid || ((tp_mark[b >> 5] >> (b & 31)) & 1u);
             if (exact) {
                 ++again;
                 again_dif += __float_as_uint(s1[b]) != __float_as_uint(s3[b]);
+            } else if (s1[b] == -1.f) {
+                ++pruned;
+                bad += !(s3[b] < __uint_as_float(s_cutoff));
             } else {
                 ++kept;
                 const float e = __fmaf_ru(pq.x, kn[b].y, __fmaf_ru(pq.y, kn[b].x, tp::kAbs));
@@ -4079,6 +4138,8 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
                 ratio = fmaxf(ratio, r == r ? r : tp_inf());
             }
         }
+        if (pruned) atomicAdd(&g_tp_stats[tp::kChkGeo], pruned);
+        if (bad) atomicAdd(&g_tp_stats[tp::kChkGeoBad], bad);
         atomicAdd(&s_acc[1], again);
         atomicAdd(&s_acc[2], again_dif);
         atomicAdd(&s_acc[3], kept);
@@ -4144,16 +4205,19 @@ int64_t qsa_two_pass_min_blocks() {
     }();
     return v;
 }
-uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks)).total; }
 
 bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream) {
     if (!qsa_two_pass_on() || !tp_device_ok() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks));
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
     if (n_blocks <= 0) return true;
     float2* kn = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + L.kn);
     tp_keys_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(pooled, n_blocks, kn);
+    if (L.state && n_blocks >= 32 * TC_NB)
+        geo_groups<<<(unsigned) (n_blocks / TC_NB), 256, 0, (cudaStream_t) stream>>>(
+            pooled, kn, geo_buffers(scratch, L, max_blocks));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass keys: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -4161,12 +4225,14 @@ bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t
 
 bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               int32_t* selected, int64_t cap) {
     if (nq <= 0) return true;
+    if (selected && cap < qsa_selection_width(kTopkMaxCells, s)) return false;
     if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         nq > nq_cap || nq_cap > 4096 || !tp_device_ok())
         return false;
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks));
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
     uint8_t* base = static_cast<uint8_t*>(scratch);
     const float2* kn = reinterpret_cast<const float2*>(base + L.kn);
@@ -4180,21 +4246,46 @@ bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
         std::fprintf(stderr, "qsa select: two-pass scores on (STRATA_SELECT_TWO_PASS=1): calls whose last query has %lld+ "
-                             "blocks score every block in single-pass TF32 and again in 3xTF32 where the bound reaches the "
+                             "blocks use single-pass TF32 and again in 3xTF32 where the bound reaches the "
                              "cut-off (the same cells as the 3xTF32 scorer)\n", (long long) qsa_two_pass_min_blocks());
     const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
     const int64_t per = (int64_t) TC_NB * TP1_ITER;
-    tp_score1_kernel<<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq,
-                                                                                         max_blocks, reach, scores, tiles);
+    const dim3 grid(qtiles, (unsigned) ((reach + per - 1) / per));
+    // Compact selection is independent of geometric screening. Either can run on its own.
+    static const bool compact_on = [] {
+        const char* v = std::getenv("STRATA_SELECT_COMPACT");
+        return v && !std::strcmp(v, "1") && !std::getenv("STRATA_TOPK_OLD");
+    }();
+    const bool compact = compact_on && selected && cap > TP_FINAL && max_blocks <= TP_WORDS * 32;
+    Geo geo{};
+    if (L.state && reach > 32 * TC_NB && active_blocks > 0) {
+        geo = geo_buffers(scratch, L, max_blocks);
+        const int64_t groups = (reach - 1) / TC_NB;
+        tp_score1_kernel<ScoreMode::Anchors><<<dim3(qtiles, (unsigned) ((groups + per - 1) / per)), 128, 0, st>>>(
+            pooled, q_idx, steps, nq, geo.pitch, groups, geo.anchors, tiles, geo);
+        geo_screen<<<(unsigned) nq, TPB_T, 0, st>>>(q_idx, steps, geo);
+        tp_score1_kernel<ScoreMode::Screened><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach,
+                                                                   scores, tiles, geo);
+    } else {
+        tp_score1_kernel<ScoreMode::Plain><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach,
+                                                                scores, tiles, geo);
+    }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) two_pass::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
-                                                                                 mode, cnt, ids, tiles);
+                                                                                 mode, cnt, ids, tiles, geo.state,
+                                                                                 compact ? selected : nullptr, cap);
     tp_rescore_kernel<<<(unsigned) nq, 128, 0, st>>>(pooled, q_idx, max_blocks, mode, cnt, ids, tiles, scores);
     const int64_t ranges = (reach + (int64_t) TC_NB * TC_ITER - 1) / ((int64_t) TC_NB * TC_ITER);
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     tp_full_kernel<<<dim3((unsigned) (ranges < 32 ? ranges : 32), qtiles), 128, bytes, st>>>(pooled, q_idx, steps, nq,
                                                                                              max_blocks, reach, tiles,
                                                                                              scores);
+    if (compact) {
+        tp_final_kernel<<<(unsigned) nq, TPB_T, 0, st>>>(scores, steps, max_blocks, cap, selected, tiles);
+        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, st>>>(scores, steps, max_blocks, cap, selected, tiles);
+    } else if (selected) {
+        qsa_block_topk(scores, steps, nq, max_blocks, cap, s, selected, stream, active_blocks);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -4210,7 +4301,7 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
         if (!said.exchange(true)) std::fprintf(stderr, "qsa two-pass check: %lld blocks are too many to check\n", (long long) max_blocks);
         return;
     }
-    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks);
+    const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks));
     const uint8_t* base = static_cast<const uint8_t*>(scratch);
     tp_check_kernel<<<(unsigned) nq, 256, mark, (cudaStream_t) stream>>>(
         scores, ids, ref_scores, ref_ids, steps, max_blocks, cap, reinterpret_cast<const float2*>(base + L.kn),
@@ -4243,7 +4334,7 @@ int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
 bool qsa_two_pass_keys(QsaKeys, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
 bool qsa_block_scores_two_pass(QsaKeys, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
-                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t) { return false; }
+                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t, int32_t*, int64_t) { return false; }
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }

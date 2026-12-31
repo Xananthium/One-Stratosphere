@@ -107,13 +107,22 @@ inline float tf32_rna_host(float x) {
     return r;
 }
 
+/// The screen needs 32 complete witness pages and has room for four pages per thread.
+constexpr int kGeometryPageBlocks = 32;
+constexpr int kGeometryMaxPages = 2048;
+constexpr bool geometry_supported(int64_t max_blocks) {
+    const int64_t pages = max_blocks / kGeometryPageBlocks;
+    return pages >= 32 && pages <= kGeometryMaxPages;
+}
+
 /// Scratch the two-pass scorer takes from the caller (bytes, 256-aligned parts): the key norms of every block
 /// (one layer, one chunk) and, per call of at most nq_cap queries, the coefficients, modes, residue counts, re-score
-/// lists and the 16-query tile flags.
+/// lists and the 16-query tile flags. Geometry appends page bounds, per-query anchors and screen state.
 struct Layout {
+    uint64_t groups = 0, anchors = 0, state = 0;
     uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, total = 0;
 };
-inline Layout layout(int64_t nq_cap, int64_t max_blocks) {
+inline Layout layout(int64_t nq_cap, int64_t max_blocks, bool geometry = false) {
     auto up = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
     Layout l;
     uint64_t o = 0;
@@ -123,6 +132,12 @@ inline Layout layout(int64_t nq_cap, int64_t max_blocks) {
     l.cnt = o;   o += up((uint64_t) nq_cap * 8u * 4u);
     l.ids = o;   o += up((uint64_t) nq_cap * 8u * (uint64_t) kResCap * 4u);
     l.tiles = o; o += up((uint64_t) ((nq_cap + 15) / 16) * 4u);
+    if (geometry) {
+        const uint64_t pages = (uint64_t) max_blocks / kGeometryPageBlocks;
+        l.groups = o;  o += up(pages * 16);
+        l.anchors = o; o += up(pages * (uint64_t) nq_cap * 4);
+        l.state = o;   o += up(8);
+    }
     l.total = o;
     return l;
 }
@@ -139,7 +154,7 @@ enum Stat : int {
     kStBandMax,         ///< the most blocks scored again for one query
     kStCand,            ///< candidate blocks (the band kernel's shared list)
     kStCandMax,
-    kStBlocks,          ///< blocks scored once (single-pass) in two-pass calls
+    kStBlocks,          ///< visible completed blocks before optional geometry screening
     kChkQueries,        ///< check: queries compared (ids)
     kChkIdQueries,      ///< check: queries whose ids differ from today's
     kChkIdEntries,      ///< check: id entries that differ
@@ -148,6 +163,14 @@ enum Stat : int {
     kChkKept,           ///< check: blocks that kept S1 (compared against eps)
     kChkKeptOut,        ///< check: ... with |S1 - S3| > eps (must be 0)
     kChkRatioMax,       ///< check: the largest |S1 - S3| / eps seen, as float bits
+    kGeoCalls,          ///< batches that ran the page screen
+    kGeoPages,          ///< 32-key groups skipped across one 16-query tile
+    kChkGeo,            ///< skipped individual scores checked against the reference threshold
+    kChkGeoBad,         ///< skipped scores at or above the reference threshold (must be zero)
+    kGeoEligible,       ///< fully visible query-page pairs tested by the screen
+    kGeoReject,         ///< query-page pairs strictly below the certified floor, before the tile vote
+    kFinalQueries,      ///< sparse queries with compact top-k
+    kFinalBlocks,       ///< blocks read by compact top-k
     kStatCount
 };
 

@@ -5366,7 +5366,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             tp_call = t0 - r0 < tp_rows && active >= tp_min &&
                                       strata::kernels::qsa_block_scores_two_pass(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                                  steps0, nb, m.sel_batch, m.max_blocks, s,
-                                                                                 m.sel_scores, m.attn, tp_bytes, m.cs, active);
+                                                                                 m.sel_scores, m.attn, tp_bytes, m.cs, active, m.sel_ids + t0 * m.cap, m.cap);
                             used_two_pass |= tp_call;
 #endif
                             if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW,
@@ -5374,7 +5374,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                  m.cs, active)))
                                 strata::kernels::qsa_block_scores(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, m.cs, active);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                            if (!tp_call) strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + t0 * m.cap, m.cs, active);
                         }
                     }
@@ -5564,7 +5564,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         tp_call = t0 < tp_rows && active >= tp_min &&
                                   strata::kernels::qsa_block_scores_two_pass(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
-                                                                             m.sel_scores, m.attn, tp_bytes, m.cs, active);
+                                                                             m.sel_scores, m.attn, tp_bytes, m.cs, active, m.sel_ids + t0 * m.cap, m.cap);
                         used_two_pass |= tp_call;
 #endif
                         if (!tp_call && (old_sel || !strata::kernels::qsa_block_scores_tc(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW,
@@ -5572,7 +5572,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.index_keys(), st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                        if (!tp_call) strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
                         // STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, one GPU): today's scores and ids for the same
@@ -7888,12 +7888,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         unsigned long long c[tp::kStatCount] = {};
         if (strata::kernels::qsa_two_pass_stats(c, true, m.cs) && c[tp::kStCalls] > 0) {
             const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
-            std::fprintf(stderr, "strata prefill: two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
+            std::fprintf(stderr, "strata prefill: two-pass QSA select: %llu calls, %llu queries (%llu blocks considered) in single-pass TF32, "
                                  "%llu blocks again in 3xTF32 (%.1f per query, max %llu), %llu queries flagged (%llu "
                                  "16-query tiles in full), %llu selecting every cell; candidates %.0f per query (max %llu)\n",
                          c[tp::kStCalls], sparse, c[tp::kStBlocks], c[tp::kStBand], kept ? (double) c[tp::kStBand] / kept : 0.0,
                          c[tp::kStBandMax], c[tp::kStFull], c[tp::kStFullTiles], c[tp::kStIdentity],
                          kept ? (double) c[tp::kStCand] / kept : 0.0, c[tp::kStCandMax]);
+            if (c[tp::kFinalQueries] > 0)
+                std::fprintf(stderr, "strata prefill: QSA compact: %llu queries, %llu finalist blocks\n",
+                             c[tp::kFinalQueries], c[tp::kFinalBlocks]);
+            if (c[tp::kGeoCalls] > 0)
+                std::fprintf(stderr, "strata prefill: QSA geometry: %llu batches screened, %llu page tiles skipped, "
+                             "%llu of %llu query pages excluded before voting, %llu skipped scores checked, %llu invalid\n",
+                             c[tp::kGeoCalls], c[tp::kGeoPages], c[tp::kGeoReject], c[tp::kGeoEligible],
+                             c[tp::kChkGeo], c[tp::kChkGeoBad]);
             if (c[tp::kChkQueries] > 0) {
                 const uint32_t rb = (uint32_t) c[tp::kChkRatioMax];
                 float ratio = 0.0f;

@@ -216,6 +216,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(qsa_two_pass_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_two_pass_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_two_pass_parity COMMAND qsa_two_pass_parity)
+    add_test(NAME qsa_compact_parity COMMAND qsa_two_pass_parity)
+    set_tests_properties(qsa_compact_parity PROPERTIES SKIP_RETURN_CODE 77
+                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_COMPACT=1;STRATA_SELECT_GEOMETRY=0")
+    add_test(NAME qsa_geometry_parity COMMAND qsa_two_pass_parity)
+    set_tests_properties(qsa_geometry_parity PROPERTIES SKIP_RETURN_CODE 77
+                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_GEOMETRY=1;STRATA_SELECT_COMPACT=1")
     set_tests_properties(qsa_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SELECT_TWO_PASS=1")
   endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
