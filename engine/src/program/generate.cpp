@@ -99,6 +99,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/gate6.hpp"
 #include "strata/kernels/indexed_gdn.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -5326,6 +5327,23 @@ int main(int argc, char** argv) {
 #endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    const auto& gate6 = strata::core::Gate6Set::configured();
+    if (!gate6.error.empty()) {
+        std::fprintf(stderr, "strata generate: STRATA_HC_GATE6: %s\n", gate6.error.c_str());
+        return 2;
+    }
+    if (gate6.enabled || !gate6.learn.empty()) {
+#if STRATA_CUDA_Q6_HEAD
+        const bool compatible = strata::kernels::fused_gr_gate6_supported() &&
+            strata::core::NativeDense::hc_q8_requested() && !o.native_dense_gguf.empty() && !o.no_fused_gr;
+#else
+        const bool compatible = false;
+#endif
+        if (!compatible) {
+            std::fprintf(stderr, "strata generate: STRATA_HC_GATE6 needs Flash-Next, CUDA SM86, native fused GR and STRATA_HC_Q8=1\n");
+            return 2;
+        }
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -14621,6 +14639,8 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                const auto& gate = strata::core::Gate6Set::configured();
+                if (gate.enabled) c.switches.emplace_back("hc_gate6_q8_v1", static_cast<int64_t>(gate.identity));
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;

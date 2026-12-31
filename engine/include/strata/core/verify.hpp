@@ -44,6 +44,7 @@
 #include <vector>
 
 namespace strata::core {
+class Gate6Stats;
 struct ReplayCache;
 struct ExpertReplay;
 struct BatchSampling;
@@ -715,6 +716,15 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
+    float* gate6_ = nullptr;
+    unsigned long long* gate6_count_ = nullptr;
+    float* h_gate6_ = nullptr;
+    float* m_gate6_ = nullptr;
+    Gate6Stats* gate6_stats_ = nullptr;
+    unsigned long long gate6_seen_ = 0;
+    bool gate6_reported_ = false;
+    bool init_gate6(const WeightTable& wt, const ModelGeometry& g, std::string& err);
+    void finish_gate6();
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     bool upload_slot_offsets();
     bool resident_first_ = false;

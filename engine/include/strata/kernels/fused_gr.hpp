@@ -51,8 +51,15 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    // Optional Q8 gate factors. All rows in a slice share the immutable
+    // table. The counter belongs to the verifier, including captured launches.
+    const float* gate6 = nullptr;
+    unsigned long long* gate6_count = nullptr;
+    float* gate6_sample = nullptr;  ///< optional mapped [uint64 count, lo[320], xn[10240]]
 };
 
+constexpr int kGate6Rank = 6, kGate6Keep = 1024;
+bool fused_gr_gate6_supported();
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);

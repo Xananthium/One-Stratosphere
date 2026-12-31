@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tests=(acceptance_estimator_test adaptive_verification_test batch_read_test prefill_step_test rolling_checkpoints_test slot_kv_plan_test
        loan_rules_test routed_stream_test conversation_split_failure_test
-       qsa_two_pass_test qsa_two_pass_status_test qsa_learned_profile_test gdn_budget_test)
+       qsa_two_pass_test qsa_two_pass_status_test qsa_learned_profile_test gdn_budget_test gate6_pack_test gate6_stats_test)
 cmake -S engine -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF \
   -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON
 cmake --build build-check -j 4 --target "${tests[@]}"
@@ -13,7 +13,7 @@ ctest --test-dir build-check --output-on-failure --no-tests=error -R "^($pattern
 python3 -B -m unittest terminal.serve.test_continuous_queue terminal.serve.test_parallel \
   terminal.serve.test_server_script_mode terminal.serve.test_q36_config \
   terminal.serve.test_web_header_brand terminal.serve.test_web_speculation terminal.tools.test_prepare_qwen \
-  terminal.tools.test_serve_load terminal.tools.test_one_profile terminal.tools.test_gguf_reader_malformed \
+  terminal.tools.test_serve_load terminal.tools.test_one_profile terminal.tools.test_pack_gate6 terminal.tools.test_gguf_reader_malformed \
   terminal.tools.test_fetch_mtp terminal.tools.test_iq_pack.SplitArtifactTests
 PYTHONPATH="$PWD/terminal" python3 -B -m unittest serve.test_vision_cpu_fallback \
   serve.test_vision_elastic.OnDemandByDefault serve.test_standalone serve.test_genesis_shapes_replay \

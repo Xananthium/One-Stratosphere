@@ -2241,7 +2241,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
 // SM86: each warp projects two rows at a time, sharing each float4 of
 // activations across the pair. Keep two blocks resident and put all 16
 // short inject blocks after the regular rows in the launch order.
-template <int T>
+template <int T, bool Sample>
 __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_pair_kernel(GrMulti m, float* __restrict__ part,
                                                                      float* __restrict__ ssg) {
     constexpr int Group = 2, P = s26ts::pow2_ceil(T);
@@ -2256,6 +2256,17 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_pair_kernel(GrMulti m, 
     const int sub = lane & 7, bl = lane >> 3;
     const int tk = s26ts::tsum_token<P>(lane);
     const bool owner = tk < T && lane == s26ts::tsum_lane<P>(tk);
+    if constexpr (Sample) {
+        // One decision per slice. Later kernels on this stream see the same
+        // row index even if the counter advances again. A stride of 17 rotates
+        // through all slots at every fixed batch width from 1 through 16.
+        if (rg == 0 && kc == 0 && t == 0) {
+            const auto before = atomicAdd(m.a[0].gate6_count, (unsigned long long) T);
+            const int row = (17 - before % 17) % 17;
+            m.xn[T * D - 1] = row < T ? float(row) : -1.f;
+            if (row < T) *reinterpret_cast<unsigned long long*>(m.a[0].gate6_sample) = before + row + 1;
+        }
+    }
     // Only the five warps with columns contribute to the sum of squares.
     if (t < Q8_KC / 4) {
         const int col = kc * Q8_KC + 4 * t;
@@ -2337,7 +2348,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_pair_kernel(GrMulti m, 
 
 // All up blocks use the same normalized projection. In the separate launch
 // each block finishes one token into the unused tail of its slice's scratch.
-template <int T, bool Once>
+template <int T, bool Once, int Block = Q8_UP_THREADS>
 __device__ __forceinline__ void gr_prepare_q8(const GrMulti& m, const float* part, const float* ssg,
                                              float rsS[][HC], float lo[][LR]) {
     const int t = threadIdx.x, first = Once ? blockIdx.x : 0;
@@ -2352,7 +2363,7 @@ __device__ __forceinline__ void gr_prepare_q8(const GrMulti& m, const float* par
         if (publish) m.a[first + k].rs[c] = r;
     }
     __syncthreads();
-    for (int i = t; i < T * PR; i += (Once ? PR : Q8_UP_THREADS)) {
+    for (int i = t; i < T * PR; i += (Once ? PR : Block)) {
         const int k = i / PR, r = i - k * PR;
         if (r >= LR && (!publish || m.a[first + k].w_inject == nullptr)) continue;
         float sum = 0.0f;
@@ -2451,10 +2462,60 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
 }
 
+// The full projection and the protected rows of the six-coordinate projection
+// use exactly the same packed bytes, FP32 products and warp reduction.
+template <int T>
+__device__ __forceinline__ float gr_up_q8_dot(const uint8_t* up, int row, int lane, const float lo[][LR]) {
+    constexpr int P = s26ts::pow2_ceil(T);
+    const uint8_t* p = up + (size_t) row * (LR / 32) * Q8B;
+    uint32_t q[Q8_UPS] = {};
+    float d[Q8_UPS] = {};
+#pragma unroll
+    for (int s = 0; s < Q8_UPS; ++s) {
+        const int v = 4 * lane + 128 * s;
+        if (v < LR) {
+            const uint8_t* blk = p + (v >> 5) * Q8B;
+            q[s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
+            d[s] = q8_half(q8_ld16(blk));
+        }
+    }
+    float acc[P] = {};
+#pragma unroll
+    for (int s = 0; s < Q8_UPS; ++s) {
+        const int v = 4 * lane + 128 * s;
+        if (v < LR) {
+            const float4 w = q8_four(q[s], d[s]);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+    }
+    return s26ts::tsum<P>(acc, lane);
+}
+
+// The post-SiLU vector and normalized residual come from the same row.
+template <bool Sample>
+__device__ __forceinline__ int gr_sample_row(const GrMulti& m) {
+    if constexpr (Sample) return int(m.xn[m.T * D - 1]);
+    return -1;
+}
+template <bool Sample, int T>
+__device__ __forceinline__ void gr_sample_lo(const GrMulti& m, const float (&lo)[T][LR]) {
+    if constexpr (Sample) {
+        const int row = gr_sample_row<Sample>(m);
+        if (row >= 0 && blockIdx.x == 0) {
+            for (int j = threadIdx.x; j < LR; j += blockDim.x) m.a[0].gate6_sample[2 + j] = lo[row][j];
+        }
+    }
+}
+
 // One SM86 block owns a full 32-column Q8_1 group. Project one feature per
 // warp. The padded shared row gives each token a different bank on writes,
 // then a warp reads consecutive features for one token and stream.
-template <int T>
+template <int T, bool Sample>
 __global__ void __launch_bounds__(UP_COLS * 32) gr_up_q8_tile_kernel(GrMulti m, const float* __restrict__ part,
                                                                     const float* __restrict__ ssg) {
     constexpr int P = s26ts::pow2_ceil(T);
@@ -2463,6 +2524,7 @@ __global__ void __launch_bounds__(UP_COLS * 32) gr_up_q8_tile_kernel(GrMulti m, 
     __shared__ float g[T][HC * UP_COLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UP_COLS;
+    const int sample = gr_sample_row<Sample>(m);
     if constexpr (Q8_SPLIT<T>) {
         if (t < T * HC) rsS[t / HC][t % HC] = m.a[t / HC].rs[t % HC];
         for (int i = t; i < T * LR; i += Q8_UP_THREADS) lo[i / LR][i % LR] = ssg[T * Q8_NKC + i];
@@ -2470,37 +2532,12 @@ __global__ void __launch_bounds__(UP_COLS * 32) gr_up_q8_tile_kernel(GrMulti m, 
         gr_prepare_q8<T, false>(m, part, ssg, rsS, lo);
     }
     __syncthreads();
+    gr_sample_lo<Sample>(m, lo);
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
         const int row = c * N + d0 + warp;
-        const uint8_t* p = m.a[0].q8_up + (size_t) row * (LR / 32) * Q8B;
-        uint32_t q[Q8_UPS] = {};
-        float d[Q8_UPS] = {};
-#pragma unroll
-        for (int s = 0; s < Q8_UPS; ++s) {
-            const int v = 4 * lane + 128 * s;
-            if (v < LR) {
-                const uint8_t* blk = p + (v >> 5) * Q8B;
-                q[s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
-                d[s] = q8_half(q8_ld16(blk));
-            }
-        }
-        float acc[P] = {};
-#pragma unroll
-        for (int s = 0; s < Q8_UPS; ++s) {
-            const int v = 4 * lane + 128 * s;
-            if (v < LR) {
-                const float4 w = q8_four(q[s], d[s]);
-#pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
-                    acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
-                    acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
-                }
-            }
-        }
         const int k = s26ts::tsum_token<P>(lane);
-        const float dot = s26ts::tsum<P>(acc, lane);
+        const float dot = gr_up_q8_dot<T>(m.a[0].q8_up, row, lane, lo);
         if (k < T && lane == s26ts::tsum_lane<P>(k)) g[k][c * UP_COLS + warp] = dot;
     }
     const int tk = warp / HC, c = warp % HC, col = d0 + lane;
@@ -2520,6 +2557,7 @@ __global__ void __launch_bounds__(UP_COLS * 32) gr_up_q8_tile_kernel(GrMulti m, 
             a.R_out[idx] = rv;
         }
         const float x = rv * wn * rsS[tk][c];
+        if (sample == tk) m.a[0].gate6_sample[2 + LR + idx] = x;
         g[tk][c * UP_COLS + lane] = x * sigmoidf_(g[tk][c * UP_COLS + lane]);
     }
     __syncthreads();
@@ -2533,6 +2571,93 @@ __global__ void __launch_bounds__(UP_COLS * 32) gr_up_q8_tile_kernel(GrMulti m, 
     }
 }
 
+
+// Flash-Next SM86 pilot. Keep only six coordinates and the 1024 protected
+// logits per token, after the partials, sums and (for T >= 4) low ranks.
+// All storage belongs to this slice, including under concurrent graph replays.
+constexpr int Gate6Width = kGate6Rank + kGate6Keep;
+constexpr int Gate6Bias = kGate6Rank * LR;
+constexpr int Gate6Table = Gate6Bias + D;
+constexpr int Gate6Rows = Gate6Table + kGate6Rank * D;
+constexpr int Gate6Slots = Gate6Rows + kGate6Keep;
+static_assert(!Q8_SM86 || Q8_NKC * (PR + 1) + LR + Gate6Width < D, "reserve last float for sampling");
+
+template <int T, bool Sample>
+__global__ void __launch_bounds__(THREADS) gr_gate6_encode_kernel(GrMulti m, const float* part,
+                                                                 const float* ssg, float* encoded) {
+    constexpr int P = s26ts::pow2_ceil(T);
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    const int t = threadIdx.x, lane = t & 31;
+    const int item = blockIdx.x * WARPS + (t >> 5);
+    const float* pack = m.a[0].gate6;
+    const int row = item >= kGate6Rank && item < Gate6Width ? (int) pack[Gate6Rows + item - kGate6Rank] : 0;
+    if constexpr (!Sample) {
+        if (blockIdx.x == 0 && t == 0 && m.a[0].gate6_count) atomicAdd(m.a[0].gate6_count, (unsigned long long) T);
+    }
+    if constexpr (Q8_SPLIT<T>) {
+        for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = ssg[T * Q8_NKC + i];
+    } else {
+        gr_prepare_q8<T, false, THREADS>(m, part, ssg, rs, lo);
+    }
+    __syncthreads();
+    gr_sample_lo<Sample>(m, lo);
+    if (item >= Gate6Width) return;
+
+    float dot;
+    if (item < kGate6Rank) {
+        float acc[P] = {};
+#pragma unroll
+        for (int j = lane; j < LR; j += 32) {
+            const float w = pack[item * LR + j];
+#pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = fmaf(w, lo[k][j], acc[k]);
+        }
+        dot = s26ts::tsum<P>(acc, lane);
+    } else {
+        dot = gr_up_q8_dot<T>(m.a[0].q8_up, row, lane, lo);
+    }
+    const int k = s26ts::tsum_token<P>(lane);
+    if (k < T && lane == s26ts::tsum_lane<P>(k)) encoded[k * Gate6Width + item] = dot;
+}
+
+// One warp per stream, one block per token and Q8_1 group. The reverse
+// index is zero for reconstructed rows and one-based for protected rows.
+template <bool Sample>
+__global__ void __launch_bounds__(HC * UP_COLS) gr_gate6_mix_kernel(GrMulti m, const float* encoded) {
+    __shared__ float g[HC][UP_COLS];
+    const int k = blockIdx.y, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int d0 = blockIdx.x * UP_COLS, d = d0 + lane, i = c * N + d;
+    const FusedGrArgs& a = m.a[k];
+    const float* pack = m.a[0].gate6;
+    const float* z = encoded + k * Gate6Width;
+    const int slot = (int) pack[Gate6Slots + i];
+    float rv = a.R[i];
+    if (a.apply) {
+        rv = fmaf(a.bo_prev[d], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+        a.R_out[i] = rv;
+    }
+    const float x = rv * a.w_norm[i] * a.rs[c];
+    if (gr_sample_row<Sample>(m) == k) m.a[0].gate6_sample[2 + LR + i] = x;
+    float dot;
+    if (slot) {
+        dot = z[kGate6Rank + slot - 1];
+    } else {
+        dot = pack[Gate6Bias + i];
+#pragma unroll
+        for (int j = 0; j < kGate6Rank; ++j) dot = fmaf(z[j], pack[Gate6Table + j * D + i], dot);
+    }
+    g[c][lane] = x * sigmoidf_(dot);
+    __syncthreads();
+    if (c == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) sum += g[s][lane];
+        const float xi = sum / (float) HC;
+        a.mixed[d] = xi;
+        if (a.q8_mixed) gr_publish_q8(m, k, lane, d0, xi);
+    }
+}
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
@@ -2954,14 +3079,27 @@ template <int T> void launch_q8_portable(const GrMulti& m, float* part, float* s
     else gr_up_q8_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
 }
 
+template <int T, bool Sample>
+void launch_q8_sm86(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
+                    int stamp_i0) {
+    gr_down_q8_pair_kernel<T, Sample><<<dim3(Q8_NKC, Q8_RG + 1), THREADS, 0, st>>>(m, part, ssg);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    if constexpr (Q8_SPLIT<T>) gr_finish_q8_kernel<<<T, PR, 0, st>>>(m, part, ssg);
+    if (m.a[0].gate6) {
+        float* encoded = ssg + T * (Q8_NKC + LR);
+        gr_gate6_encode_kernel<T, Sample><<<(Gate6Width + WARPS - 1) / WARPS, THREADS, 0, st>>>(m, part, ssg, encoded);
+        gr_gate6_mix_kernel<Sample><<<dim3(UP_BLOCKS, T), HC * UP_COLS, 0, st>>>(m, encoded);
+    } else {
+        gr_up_q8_tile_kernel<T, Sample><<<UP_BLOCKS, Q8_UP_THREADS, 0, st>>>(m, part, ssg);
+    }
+}
+
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                  int stamp_i0) {
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if constexpr (Q8_SM86) {
-        gr_down_q8_pair_kernel<T><<<dim3(Q8_NKC, Q8_RG + 1), THREADS, 0, st>>>(m, part, ssg);
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        if constexpr (Q8_SPLIT<T>) gr_finish_q8_kernel<<<T, PR, 0, st>>>(m, part, ssg);
-        gr_up_q8_tile_kernel<T><<<UP_BLOCKS, Q8_UP_THREADS, 0, st>>>(m, part, ssg);
+        if (m.a[0].gate6_sample) launch_q8_sm86<T, true>(m, part, ssg, st, stamp_buf, stamp_i0);
+        else launch_q8_sm86<T, false>(m, part, ssg, st, stamp_buf, stamp_i0);
     } else {
         launch_q8_portable<T>(m, part, ssg, st, stamp_buf, stamp_i0);
     }
@@ -2982,6 +3120,8 @@ void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long 
 }
 
 }  // namespace
+
+bool fused_gr_gate6_supported() { return Q8_SM86; }
 
 #if STRATA_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
@@ -3177,7 +3317,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (!x.R || !x.w_norm || !((x.w_down && x.w_up) || (x.q8_down && x.q8_up)) || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
-            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
+            x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject || x.gate6 != a[0].gate6 ||
+            ((x.gate6 || a[0].gate6_sample) && (!Q8_SM86 || !x.q8_down || !x.q8_up)) ||
+            (a[0].gate6_sample && !a[0].gate6_count)) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
@@ -3384,6 +3526,8 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         FusedGrArgs s[kFusedGrMaxT];
         for (int k = 0; k < ct; ++k) s[k] = a[c0 + k];
         s[0].q8_cnt = a[0].q8_cnt;
+        s[0].gate6_count = a[0].gate6_count;
+        s[0].gate6_sample = a[0].gate6_sample;
         q8 = fused_gr_read_multi_slice(s, ct, xn_scratch + (size_t) c0 * D, stream, c0 == 0 ? stamp_buf : nullptr, stamp_i0);
     }
     return q8;
