@@ -111,7 +111,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/mtp_batch.cu src/kernels/cuda/q6_head.cu
-                   src/kernels/cuda/q6_lookup.cu)
+                   src/kernels/cuda/q6_lookup.cu src/kernels/cuda/exit_learner.cu)
     target_link_libraries(strata_kernels PRIVATE CUDA::cublas)
     if(STRATA_BUILD_TESTS)
       add_executable(q6_lookup_test tests/cuda/q6_lookup_test.cpp)

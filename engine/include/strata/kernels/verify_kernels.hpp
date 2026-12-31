@@ -23,6 +23,8 @@ namespace strata::kernels {
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
 inline constexpr int kVerifyMaxT = kWindowMaxT;
+/// Covered route intentionally omitted from the plan. UINT16_MAX remains a missing expert.
+inline constexpr uint16_t kSkippedGpuRoute = 0xfffe;
 /// --lookup-max-t: the longest one-conversation window (a prompt-lookup window).  In a build whose windows hold 8 rows, a
 /// window past kVerifyMaxT tokens runs as two token groups of at most kVerifyMaxT each (the --spec-split layout), so every
 /// per-group kernel, the CPU experts and the drafter keep their kVerifyMaxT rows; only the window-wide parts (staging,
@@ -131,11 +133,14 @@ void resident_prefix(const int32_t* ids, int n_entries, int k, const int32_t* re
 /// Run before publishing the host doorbell on the same stream when the host consumes kind.
 /// With all_gpu_ids, only the two device maps are used. Write the logical IDs there
 /// (UINT16_MAX on a miss) instead of building the PCIe suffix and CPU assignments.
+/// In that mode only, nonzero skipped[t] omits all k entries for row t and records
+/// kSkippedGpuRoute for each. The caller must clear those rows' output parts.
 void mapped_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                  const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                  long long capx, const unsigned long long* alias, const int32_t* pcie_num, int staging_cap,
                  bool min1, int tail_rank, int32_t* kind, void* stream,
-                 const uint8_t* const* kv_experts = nullptr, uint16_t* all_gpu_ids = nullptr);
+                 const uint8_t* const* kv_experts = nullptr, uint16_t* all_gpu_ids = nullptr,
+                 const int* skipped = nullptr);
 #endif
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);

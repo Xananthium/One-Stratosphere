@@ -31,6 +31,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/q6_lookup.hpp"
+#include "strata/kernels/exit_learner.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -340,7 +341,7 @@ public:
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                           const int64_t* pos, std::string& err);
+                           const int64_t* pos, std::string& err, const Verifier* teacher = nullptr);
     /// Serves the layers of this stage's window that have rung (the CPU pool and the flags), with no CUDA call: 1 once
     /// every layer is served (or the window raises no host doorbells), 0 while one is still to ring.  batch_poll
     /// calls it, unless set_external_serve(true) moved it to a thread of its own (STRATA_PIPED_CONCURRENT: a CUDA
@@ -794,6 +795,7 @@ private:
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     strata::kernels::q6_lookup::Workspace* lookup_ = nullptr;
+    strata::kernels::exit_learner::Learner* exits_ = nullptr;
     bool update_lookup_bias(std::string& err);
     int max_t_ = 0;
     bool sm86_projections_ = false;   ///< SM86 projection support on this stage, including stages without a head

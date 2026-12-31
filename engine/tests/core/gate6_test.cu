@@ -91,6 +91,24 @@ int main() {
         std::fprintf(stderr, "gate6 requires SM86 Flash-Next\n");
         return 77;
     }
+    // Use nonzero low bytes and multiple blocks, including a partial CTA.
+    // The learned tables are bound to every byte of the quantized matrix.
+    {
+        constexpr int blocks = 19;
+        std::vector<uint16_t> input(32 * blocks, 0);
+        for (int b = 0; b < blocks; ++b) input[32 * b + b] = bf16_from_f32(float(b + 1));
+        Device<uint16_t> src(input);
+        Device<Q8> packed(blocks);
+        check(cudaMemset(packed.p, 0, blocks * sizeof(Q8)));
+        fused_gr_quantize_q8_0(src.p, reinterpret_cast<uint8_t*>(packed.p), blocks, nullptr);
+        auto result = packed.read(blocks);
+        for (int b = 0; b < blocks; ++b) {
+            if (result[b].scale != f16_from_f32(float(b + 1) / 127.f) || result[b].code[b] != 127) {
+                std::fprintf(stderr, "gate6: Q8 scale/code mismatch in block %d\n", b);
+                return 1;
+            }
+        }
+    }
     std::mt19937 rng(4321);
     auto sample = [&] { return std::uniform_real_distribution<float>(-1, 1)(rng); };
     std::vector<Q8> down(LR * D / 32), up(D * LR / 32);

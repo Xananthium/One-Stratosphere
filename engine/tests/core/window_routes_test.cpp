@@ -82,6 +82,54 @@ void gpu_routes() {
     }
 }
 
+void skipped_gpu_routes() {
+    constexpr int first = 0, end = 49, k = 10, entries = 4 * k;
+    constexpr auto skip = strata::kernels::kSkippedGpuRoute;
+    std::vector<uint16_t> ids((end - first) * entries, 7);
+    std::vector<float> recent(end * experts, 0);
+    std::vector<uint64_t> lifetime(end * experts, 0);
+    auto fold = [&](int* omitted) {
+        return fold_gpu_routes(ids.data(), first, end, entries, experts, recent, lifetime, omitted);
+    };
+    // The same expert occurs in skipped and live rows. Omit both ends of
+    // each eligible layer, including the row that crosses a warp boundary.
+    for (int l = 0; l <= 47; ++l) {
+        auto* layer = ids.data() + (l - first) * entries;
+        std::fill_n(layer, k, skip);
+        std::fill_n(layer + entries - k, k, skip);
+    }
+    ++cases;
+    check(!fold(nullptr), "omitted entries require explicit opt-in");
+    int omitted = -1;
+    check(fold(&omitted) && omitted == 48 * 2 * k, "count skipped entries across eligible layers");
+    for (int l = first; l < end; ++l) {
+        const int expected = l == 48 ? entries : entries - 2 * k;
+        check(recent[l * experts + 7] == expected && lifetime[l * experts + 7] == uint64_t(expected),
+              "count only live duplicate routes");
+    }
+    const auto ref = recent;
+    const auto total = lifetime;
+    auto invalid = [&](int offset, uint16_t value) {
+        ++cases;
+        const auto old = ids[offset];
+        ids[offset] = value;
+        omitted = -1;
+        check(!fold(&omitted), "reject malformed or unauthorized omission");
+        check(omitted == -1 && recent == ref && lifetime == total, "failed plan changes no counters");
+        ids[offset] = old;
+    };
+    invalid(0, UINT16_MAX);
+    invalid(int(ids.size()) - 1, skip);
+    invalid(9 * entries - 1, UINT16_MAX);
+    invalid(9 * entries - 1, experts);
+    std::fill_n(ids.data(), entries, skip);
+    std::vector<float> empty;
+    check(fold_gpu_routes(ids.data(), 47, 48, entries, experts, empty, lifetime, &omitted)
+          && omitted == entries && lifetime == total, "entire row set skipped with tracking disabled");
+    std::fill(ids.begin(), ids.end(), 0);
+    check(fold(&omitted) && omitted == 0, "clear the previous skip count on a full plan");
+}
+
 void verify(int nt, int k, const int32_t* ids, const int32_t* kind) {
     ++cases;
     const int n = nt * k;
@@ -130,6 +178,7 @@ void verify(int nt, int k, const int32_t* ids, const int32_t* kind) {
 
 int main() {
     gpu_routes();
+    skipped_gpu_routes();
     std::mt19937 rng(127);
     for (int nt = 1; nt <= strata::kernels::kWindowMaxT; ++nt) {
         for (int k : {1, 8, 10, kMaxWindowEntries / nt}) {

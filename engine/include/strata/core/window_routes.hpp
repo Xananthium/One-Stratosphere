@@ -2,7 +2,7 @@
 // expert-to-index table (initially all -1) and clears only the entries it touched.
 #pragma once
 
-#include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -15,15 +15,28 @@ static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries);
 // One ID per actual route, including duplicate experts and proposals later
 // rejected. Check the complete stage before changing either counter. A missing
 // GPU pointer or malformed expert ID is recorded as UINT16_MAX by the plan.
+// Only callers tracking skipped entries can omit routed work in layers 0..47.
 inline bool fold_gpu_routes(const uint16_t* ids, int first, int end, int entries, int experts,
-                            std::vector<float>& usage, std::vector<uint64_t>& routes) {
-    for (int i = 0; i < (end - first) * entries; ++i)
-        if (ids[i] >= experts) return false;
+                            std::vector<float>& usage, std::vector<uint64_t>& routes,
+                            int* skipped_entries = nullptr) {
+    int omitted = 0;
+    for (int l = first; l < end; ++l) {
+        for (int i = 0; i < entries; ++i) {
+            const auto id = ids[(l - first) * entries + i];
+            if (id == strata::kernels::kSkippedGpuRoute) {
+                if (!skipped_entries || l < 0 || l > 47) return false;
+                ++omitted;
+            } else if (id >= experts || id == UINT16_MAX) return false;
+        }
+    }
+    if (skipped_entries) *skipped_entries = omitted;
     if (usage.empty()) return true;
     for (int l = first; l < end; ++l) {
         const int base = l * experts;
         for (int i = 0; i < entries; ++i) {
-            const int j = base + *ids++;
+            const auto id = *ids++;
+            if (id == strata::kernels::kSkippedGpuRoute) continue;
+            const int j = base + id;
             usage[j] += 1.0f;   // round each occurrence as the CPU dispatcher does
             if (!routes.empty()) ++routes[j];
         }

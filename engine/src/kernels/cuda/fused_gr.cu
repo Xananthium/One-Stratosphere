@@ -3545,9 +3545,10 @@ __global__ void __launch_bounds__(256) gr_quantize_q8_0_kernel(const uint16_t* _
     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
     uint8_t* o = out + b * 34;
     if (lane == 0) {
-        const unsigned short h = __half_as_ushort(__float2half_rn(d));
-        o[0] = (uint8_t) (h & 255u);
-        o[1] = (uint8_t) (h >> 8);
+        // The allocation is aligned and every 34-byte block begins at an
+        // even address. Splitting this scale into two byte stores lost its
+        // low byte in an optimized CUDA 12.8 build for SM80.
+        *reinterpret_cast<unsigned short*>(o) = __half_as_ushort(__float2half_rn(d));
     }
     o[2 + lane] = (uint8_t) (int8_t) lrintf(roundf(v * id));
 }

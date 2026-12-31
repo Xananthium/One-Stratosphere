@@ -13634,6 +13634,11 @@ int main(int argc, char** argv) {
             }
         }
         const auto& target_head = last_st ? last_st->head : native_head;
+        if (const auto* path = std::getenv("STRATA_EXIT_LEARN"); path && *path &&
+            (!native_pipeline || !piped_mtp || !last_st || !target_head.q6_lookup_pack())) {
+            std::fprintf(stderr, "STRATA_EXIT_LEARN requires native pipelined MTP and Q6 lookup\n");
+            return 1;
+        }
         if (const char* path = std::getenv("STRATA_Q6_LOOKUP"); path && *path &&
             (!target_head.q6_lookup_pack() || !target_head.q6_striped())) {
             std::fprintf(stderr, "STRATA_Q6_LOOKUP needs a striped batch MTP target\n");
@@ -14647,6 +14652,8 @@ int main(int argc, char** argv) {
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
                 const auto& gate = strata::core::Gate6Set::configured();
                 if (gate.enabled) c.switches.emplace_back("hc_gate6_q8_v1", static_cast<int64_t>(gate.identity));
+                if (const auto* path = std::getenv("STRATA_EXIT_LEARN"); path && *path)
+                    c.switches.emplace_back("routed_exit_0_47_v1", 1);
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -15624,8 +15631,11 @@ int main(int argc, char** argv) {
         const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;
         // A prompt may reuse expert memory as scratch. The RAM arena keeps the corresponding
         // weights available to the decode workers until the last stage returns the loan.
+        const char* exit_path = std::getenv("STRATA_EXIT_LEARN");
+        const bool routed_exits = exit_path && *exit_path;
+        // Even fully resident weights use the indexed planner for the row mask.
         const bool offload_pipeline = ram_pipeline && piped &&
-            (!all_experts_resident || std::any_of(pf_parts.begin(), pf_parts.end(),
+            (routed_exits || !all_experts_resident || std::any_of(pf_parts.begin(), pf_parts.end(),
                                                   [](const PfPart& p) { return p.first >= 0; }));
         // RAM-backed pipelines select the batched pass for native last-stage drafts automatically.
         const bool split_mtp_batch = !mtp_first && (offload_pipeline ||
@@ -18837,6 +18847,10 @@ int main(int argc, char** argv) {
         // through the last verdict. Loans and swaps publish at a drain.
         const bool resident_first = pmtp && offload_pipeline && !pipe && !ajob && !a_self &&
                                     !drive.d.fs && !drive.d.peer && !drive.d.remote_count && !remote_opt;
+        if (routed_exits && (!resident_first || o.pcie_mode == "dma" || o.pcie_mode == "direct")) {
+            std::fprintf(stderr, "STRATA_EXIT_LEARN requires the indexed resident-first planner\n");
+            return 1;
+        }
         if (resident_first) {
             for (int k = 0; k < n_pipe; ++k) {
                 auto& vk = stage_verifier(k);
@@ -19671,7 +19685,7 @@ int main(int argc, char** argv) {
                 // Commit each stage's actual saved layout. Only the last stage
                 // computed a single window from the two inputs.
                 const auto commit = [&](const PGroup& group, int n) {
-                    return stage_verifier(k).batch_commit_rows(group.rows, n, group.hbase, keep.data(), group.tok, group.pos, err);
+                    return stage_verifier(k).batch_commit_rows(group.rows, n, group.hbase, keep.data(), group.tok, group.pos, err, &vk);
                 };
                 const auto* tail = k + 1 < n_pipe ? G.tail : nullptr;
                 if (!commit(G, G.S - (tail ? tail->S : 0)) || (tail && !commit(*tail, tail->S))) {

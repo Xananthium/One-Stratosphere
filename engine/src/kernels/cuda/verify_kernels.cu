@@ -1910,20 +1910,23 @@ __global__ void mapped_plan_kernel(const int32_t* ids, int n, int k, const int32
                                    const uint8_t* cache, const unsigned long long* off, long long blob,
                                    int32_t* pl, int cap, const unsigned long long* alias, const int32_t* pcie_num,
                                    int staging_cap, bool min1, int tail_rank, int32_t* kind,
-                                   const uint8_t* const* kv_experts, uint16_t* all_gpu_ids) {
+                                   const uint8_t* const* kv_experts, uint16_t* all_gpu_ids, const int* skip_rows) {
     constexpr int NW = kMappedWarps;
     __shared__ unsigned masks[NW][512], keep[NW], misses[NW], candidates[NW], sums[NW], excl[NW * 32];
     const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
     const unsigned before = (1u << lane) - 1;
     const int share = AllGpu ? 0 : *pcie_num;
-    const int e = i < n ? ids[i] : -1;
+    // Exclude omitted lanes before matching so a live duplicate still owns a
+    // compact group. All lanes must participate in the warp collectives.
+    const bool omit = AllGpu && skip_rows && i < n && skip_rows[i / k] != 0;
+    const int e = i < n && !omit ? ids[i] : -1;
     const bool valid = (unsigned) e < (unsigned) ne;
     const int slot = valid ? res[e] : -1;
     const uint8_t* extra = valid && slot < 0 && kv_experts ? kv_experts[e] : nullptr;
     const bool hit = slot >= 0 || extra;
     const unsigned long long src = !AllGpu && valid && !hit ? alias[e] : 0;
     if constexpr (AllGpu) {
-        if (i < n) all_gpu_ids[i] = hit ? uint16_t(e) : UINT16_MAX;
+        if (i < n) all_gpu_ids[i] = omit ? kSkippedGpuRoute : hit ? uint16_t(e) : UINT16_MAX;
     } else {
         const unsigned head = __ballot_sync(~0u, tail_rank <= 0 || i % k < tail_rank);
         if (!lane) keep[warp] = head;
@@ -2040,7 +2043,7 @@ void mapped_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_la
                  const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                  long long capx, const unsigned long long* alias, const int32_t* pcie_num, int staging_cap,
                  bool min1, int tail_rank, int32_t* kind, void* stream, const uint8_t* const* kv_experts,
-                 uint16_t* all_gpu_ids) {
+                 uint16_t* all_gpu_ids, const int* skipped) {
     if (n_entries < 1 || n_entries > kVerifyMaxT * 10 || n_entries > capx || k < 1 ||
         n_expert < 1 || n_expert > 512 || staging_cap < 0) {
         std::fprintf(stderr, "mapped_plan: unsupported route geometry\n");
@@ -2048,10 +2051,10 @@ void mapped_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_la
     }
     if (all_gpu_ids)
         mapped_plan_kernel<true><<<1, kMappedWarps * 32, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert,
-            cache_base, slot_off, blob, plan, (int) capx, nullptr, nullptr, 0, false, 0, nullptr, kv_experts, all_gpu_ids);
+            cache_base, slot_off, blob, plan, (int) capx, nullptr, nullptr, 0, false, 0, nullptr, kv_experts, all_gpu_ids, skipped);
     else
         mapped_plan_kernel<false><<<1, kMappedWarps * 32, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert,
-            cache_base, slot_off, blob, plan, (int) capx, alias, pcie_num, staging_cap, min1, tail_rank, kind, kv_experts, nullptr);
+            cache_base, slot_off, blob, plan, (int) capx, alias, pcie_num, staging_cap, min1, tail_rank, kind, kv_experts, nullptr, nullptr);
     check("mapped_plan");
 }
 #endif

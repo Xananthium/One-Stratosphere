@@ -779,6 +779,8 @@ Verifier::~Verifier() {
     if (d_draw_) cudaFree(d_draw_);
     if (qcnt_) cudaFree(qcnt_);
 #if STRATA_CUDA_Q6_HEAD
+    strata::kernels::exit_learner::destroy(exits_);
+    exits_ = nullptr;
     strata::kernels::q6_lookup::destroy(lookup_);
     lookup_ = nullptr;
 #endif
@@ -2683,11 +2685,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
                 auto* routes = plan_ + plan_i32_ + 16;
                 auto plan = [&](bool covered) {
                     auto* ids = covered ? reinterpret_cast<uint16_t*>(staging_) + (l - lb_) * n * K : nullptr;
+                    const int* omissions = nullptr;
+#if STRATA_CUDA_Q6_HEAD
+                    if (covered && exits_)
+                        omissions = exit_learner::decide(exits_, (int)l, mixed_, indexed.slots, indexed.begin, n, cs);
+#endif
                     mapped_plan(ids_, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                 hits_.cache_base, slot_off_d_, (long long) hits_.blob, plan_, (long long) max_t_ * K,
                                 arena_alias_ + (l - lb_) * g.n_expert, replay_->active + GdnIndex::words(T),
                                 (int) kStagingBlobs, pcie_min_one(), tail_skip_rank(), routes, cs,
-                                kv_experts_d_ ? kv_experts_d_ + l * g.n_expert : nullptr, ids);
+                                kv_experts_d_ ? kv_experts_d_ + l * g.n_expert : nullptr, ids, omissions);
                     if (!covered)
                         doorbell_routes(xm, ids_, routes, (int) (n * N), (int) (n * K), m_x_, m_ids_, m_plan_, m_seq_, cs,
                                         modes ? plan_ + 1 : nullptr, modes ? (uint32_t)(l - lb_ + 1) : 0);
@@ -2954,6 +2961,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
+#if STRATA_REPLAY_BINDINGS && STRATA_CUDA_Q6_HEAD
+        // Covered plans own all parts except for rows omitted on this layer.
+        // Restore those before the ordinary combine. Never read CPU mailboxes.
+        if (exits_ && (gpu_only || modes)) {
+            auto fill = [&] { exit_learner::replace(exits_, (int)l, mixed_, parts_out, w_, n, cs); };
+            if (!modes) fill();
+            else if (!modes->section(cs, true, fill, err)) return false;
+        }
+#endif
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
         if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -3021,6 +3037,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
 #if STRATA_REPLAY_BINDINGS
         if (packed) {
+#if STRATA_CUDA_Q6_HEAD
+            if (exits_) {
+                auto finish = [&](bool covered) {
+                    exit_learner::settle(exits_, nullptr, indexed.slots, indexed.begin, T, cs, covered);
+                };
+                if (!modes) finish(gpu_only);
+                else if (!modes->section(cs, true, [&]{ finish(true); }, err) ||
+                         !modes->section(cs, false, [&]{ finish(false); }, err)) return false;
+            }
+#endif
             indexed_handoff(indexed, nullptr, hand_out_, R_, bo_, inj2_, cs);
             return true;
         }
@@ -3160,6 +3186,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
             }
         }
       }   // the head's column chunks
+#if STRATA_REPLAY_BINDINGS && STRATA_CUDA_Q6_HEAD
+        if (exits_ && packed) {
+            auto finish = [&](bool covered) {
+                exit_learner::settle(exits_, head_logits_, indexed.slots, indexed.begin, T, cs, covered);
+            };
+            if (!modes) finish(gpu_only);
+            else if (!modes->section(cs, true, [&]{ finish(true); }, err) ||
+                     !modes->section(cs, false, [&]{ finish(false); }, err)) return false;
+        }
+#endif
         // The pipeline's save graph samples every row using this replay's
         // parameters. Its indexed window needs no preliminary greedy pick.
         // Non-indexed layouts can also serve ordinary, immediate commits.
@@ -4997,6 +5033,24 @@ bool Verifier::init_offload_plan(ArenaExpertSource& arena, ExpertDispatch* histo
                                !prof_on_ && !trace_m_ && !m_bal_ && g_->n_embd % 4 == 0;
             refresh_mapped_coverage();
         }
+#if STRATA_CUDA_Q6_HEAD
+        const auto* path = std::getenv("STRATA_EXIT_LEARN");
+        if (path && *path) {
+            if (!history_ || !replay_->packed || remote_opt_ || g_->n_layers != 48 ||
+                ss_->k != 10 || g_->n_embd != 2560 ||
+                (last_stage() && (!d_draw_ || !lookup_ || n_vocab_ != 248320))) {
+                err = "routed exits need packed 0-47, ten experts and a pipelined Q6 target";
+                return false;
+            }
+            try {
+                const auto& gate = Gate6Set::configured();
+                exits_ = strata::kernels::exit_learner::create(path, gate.identity, (int)slots_.size(), (int)lb_, (int)le_, cs_);
+            } catch (const std::exception& e) {
+                err = std::string("routed exits: ") + e.what();
+                return false;
+            }
+        }
+#endif
         std::fprintf(stderr, "strata verify: CUDA%d plans resident, PCIe and CPU experts in the graph\n", device_);
     } else {
         std::fprintf(stderr, "strata verify: resident experts overlap the host plan on CUDA%d\n", device_);
@@ -5273,7 +5327,12 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 #endif
         try {
 #if STRATA_REPLAY_BINDINGS
-            if (packed) indexed_verdicts(indexed, commitd_, m_commitd_, CB, cs_);
+            if (packed) {
+                indexed_verdicts(indexed, commitd_, m_commitd_, CB, cs_);
+#if STRATA_CUDA_Q6_HEAD
+                if (exits_) exit_learner::commit(exits_, indexed.slots, indexed.begin, commitd_, CB, S, cs_);
+#endif
+            }
             else
 #endif
             for (int t = 0; t < S; ++t)
@@ -5414,7 +5473,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 }
 
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                                 const int64_t* pos, std::string& err) {
+                                 const int64_t* pos, std::string& err, const Verifier* teacher) {
     const OnDevice on_device(device_);
     if (S < 1 || hbase < 0 || hbase > dc_rows_ - S) { err = "verify: a commit outside the saved rows"; return false; }
     auto& pending = dc_pending_[(size_t) hbase];
@@ -5439,9 +5498,20 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         c[1] = n - 1;
         for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
     }
+#if STRATA_CUDA_Q6_HEAD
+    if (exits_) {
+        if (!teacher || !teacher->exits_) { err = "missing routed exit teacher"; return false; }
+        strata::kernels::exit_learner::relay(exits_, teacher->exits_, rows, S);
+    }
+#else
+    (void)teacher;
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+#if STRATA_CUDA_Q6_HEAD
+    if (exits_) strata::kernels::exit_learner::checkpoint(exits_, S, cs_);
+#endif
     pending.clear();   // eviction synchronizes cs_ before destroying a queued commit
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
@@ -6388,15 +6458,16 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         // Only this stage updates these layers. No speculative verdict is
         // needed to count a forward, even if it rejected every draft.
         const int n = S * ss_->k;
+        int omitted = 0;
         if (released_.load() ||
             !fold_gpu_routes(reinterpret_cast<const uint16_t*>(h_x_), lb_, le_, n, g_->n_expert,
-                             history_->usage, history_->routes)) {
+                             history_->usage, history_->routes, exits_ ? &omitted : nullptr)) {
             err = "verify: invalid or missing GPU expert in a fully covered stage";
             b_running_ = false;
             return -1;
         }
         ++gpu_only_windows_;
-        const int64_t hits = n * (le_ - lb_);
+        const int64_t hits = n * (le_ - lb_) - omitted;
         if (external) external_hits_ += hits;
         else {
             history_->cache_hits += hits;
