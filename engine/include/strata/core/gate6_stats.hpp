@@ -1,4 +1,4 @@
-// Live Gate6 calibration. The producer only copies a complete, aligned five-gate
+// Live Gate6 calibration. The producer only copies a complete, aligned
 // row. The worker owns all numerical state and is the sole checkpoint writer.
 #pragma once
 
@@ -21,8 +21,16 @@
 
 namespace strata::core {
 
-class Gate6Stats {
-    static constexpr int gates = Gate6Set::count, low = Gate6Pack::low, width = Gate6Pack::width;
+namespace detail {
+
+template<bool survey>
+class Gate6Writer {
+    static constexpr int gates = survey ? Gate6Set::survey_count : Gate6Set::count;
+    static constexpr int low = Gate6Pack::low, width = Gate6Pack::width;
+    static constexpr auto filename = survey ? "survey.bin" : "stats.bin";
+    static constexpr auto signature = survey ? "OSG6SV01" : "OSG6STA1";
+    static constexpr auto label = survey ? "Gate6 survey" : "Gate6 statistics";
+    static constexpr uint64_t first_checkpoint = survey ? 256 : 128;
     static constexpr unsigned capacity = 8, stopped = 1u << 31;
     struct Sample { float gate[gates][low + width]; };
     struct Gate {
@@ -33,37 +41,43 @@ class Gate6Stats {
         Gate gate[gates];
         double cross[gates - 1][low][low];
     };
-    // OSG6STA1 is little endian, like the engine's other binary profiles.
+    // Both checkpoint formats are little endian, like the engine's other binary profiles.
     static_assert(std::endian::native == std::endian::little && std::numeric_limits<double>::is_iec559);
     static_assert(sizeof(Totals) == 8 * (2 + gates * (low + width) + (2 * gates - 1) * low * low));
 
 public:
-    Gate6Stats(std::string directory, uint64_t binding)
-        : path_(std::filesystem::path(directory) / "stats.bin"), binding_(binding) {}
+    Gate6Writer(std::string directory, uint64_t binding)
+        : path_(std::filesystem::path(directory) / filename), binding_(binding) {}
+
+    // The larger survey file needs less frequent updates after the first 2,048 rows.
+    static constexpr bool checkpoint_due(uint64_t count) {
+        const uint64_t interval = survey && count > 2048 ? 2048 : first_checkpoint;
+        return count && count % interval == 0;
+    }
 
     bool start(std::string& err) {
-        if (worker_.joinable()) { err = "Gate6 statistics already running"; return false; }
+        if (worker_.joinable()) { err = std::string(label) + " already running"; return false; }
         try {
             std::filesystem::create_directories(path_.parent_path());
             totals_ = std::make_unique<Totals>();
             totals_->binding = binding_;
             if (std::filesystem::exists(path_) && !load()) {
-                err = "invalid, unreadable or mismatched Gate6 stats.bin";
+                err = std::string("invalid, unreadable or mismatched Gate6 ") + filename;
                 return false;
             }
             // A stale temporary file left by a crash must not prevent a restart.
             tmp_ = path_.string() + ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
             if (!save(/*probe=*/true)) {
-                err = "cannot create a private Gate6 statistics checkpoint";
+                err = std::string("cannot create a private ") + label + " checkpoint";
                 return false;
             }
             ring_ = std::make_unique<Sample[]>(capacity);
             pending_.store(0);
-            worker_ = std::thread(&Gate6Stats::run, this);
+            worker_ = std::thread(&Gate6Writer::run, this);
             return true;
         } catch (const std::exception& e) {
             pending_.store(stopped);
-            err = std::string("cannot start Gate6 statistics: ") + e.what();
+            err = std::string("cannot start ") + label + ": " + e.what();
             return false;
         }
     }
@@ -82,8 +96,9 @@ public:
         return true;
     }
 
+protected:
     // The process owner stops producers first. Drain even a partial checkpoint.
-    ~Gate6Stats() {
+    ~Gate6Writer() {
         if (!worker_.joinable()) return;
         pending_.fetch_or(stopped);
         pending_.notify_one();
@@ -95,7 +110,7 @@ private:
         if (!std::filesystem::is_regular_file(path_)) return false;
         std::ifstream f(path_, std::ios::binary);
         char magic[8];
-        if (!f.read(magic, 8) || std::memcmp(magic, "OSG6STA1", 8) ||
+        if (!f.read(magic, 8) || std::memcmp(magic, signature, 8) ||
             !f.read(reinterpret_cast<char*>(totals_.get()), sizeof(Totals)) ||
             f.peek() != std::char_traits<char>::eof() || f.bad() ||
             totals_->binding != binding_ || !totals_->count || totals_->count == UINT64_MAX)
@@ -130,7 +145,7 @@ private:
         std::filesystem::permissions(tmp_, P::owner_read | P::owner_write, ec);
         bool ok = !ec;
         if (ok && !probe)
-            ok = std::fwrite("OSG6STA1", 1, 8, f) == 8 && std::fwrite(totals_.get(), sizeof(Totals), 1, f) == 1;
+            ok = std::fwrite(signature, 1, 8, f) == 8 && std::fwrite(totals_.get(), sizeof(Totals), 1, f) == 1;
         ok = std::fclose(f) == 0 && ok;
         if (ok && !probe) {
             std::filesystem::rename(tmp_, path_, ec);
@@ -179,14 +194,14 @@ private:
             pending_.fetch_sub(1);
             if (!accepted) continue;
             dirty = true;
-            if (totals_->count % 128 == 0) {
+            if (checkpoint_due(totals_->count)) {
                 dirty = !save();
-                if (dirty) std::fputs("strata: cannot checkpoint Gate6 stats.bin\n", stderr);
+                if (dirty) std::fprintf(stderr, "strata: cannot checkpoint Gate6 %s\n", filename);
             }
         }
         // A single-row aggregate would disclose the original low vector.
-        if (dirty && totals_->count >= 128 && !save())
-            std::fputs("strata: cannot flush Gate6 stats.bin\n", stderr);
+        if (dirty && totals_->count >= first_checkpoint && !save())
+            std::fprintf(stderr, "strata: cannot flush Gate6 %s\n", filename);
     }
 
     const std::filesystem::path path_;
@@ -198,6 +213,18 @@ private:
     unsigned tail_ = 0;
     std::atomic<unsigned> pending_{stopped};  // occupied slots plus shutdown bit
     std::thread worker_;
+};
+
+}  // namespace detail
+
+class Gate6Stats final : public detail::Gate6Writer<false> {
+public:
+    using Gate6Writer::Gate6Writer;
+};
+
+class Gate6Survey final : public detail::Gate6Writer<true> {
+public:
+    using Gate6Writer::Gate6Writer;
 };
 
 }  // namespace strata::core

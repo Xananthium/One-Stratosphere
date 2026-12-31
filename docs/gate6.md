@@ -65,6 +65,39 @@ uninterrupted accumulation history, in order. Consecutive rows can share a
 conversation. This measures predictability at the observed gates and does
 not establish that bypassing a layer preserves the answer.
 
+## Survey the final 14 layers
+
+Set `STRATA_HC_GATE6_SURVEY` to a private directory to sample the attention
+and feed-forward reads of layers 34 through 47. With the `17,34` split these
+are all on CUDA2. The survey requires the whole range on one stage. It
+leaves inference tables, cache identity and the five-read calibration file
+unchanged. It works with or without the five fitted gates. The separate
+output mixer is outside this range.
+
+The survey uses the same row ordinal for all 28 reads including rejected
+proposals. It saves cumulative moments for 28 gates and 27 adjacent pairs
+to `survey.bin` (about 45 MiB). The survey and calibration workers have
+independent queues, so their counts can differ. The survey checkpoints
+every 256 accepted rows through 2,048, then every 2,048. A clean shutdown
+also flushes remaining rows once the first checkpoint exists. Sampling
+adds GPU writes, CPU work and disk traffic. Unset the survey variable and
+restart to discontinue it.
+
+```sh
+umask 077
+cp "$STRATA_HC_GATE6_SURVEY/survey.bin" survey-first.bin
+# Wait for another checkpoint in the same run.
+python3 terminal/tools/pack_gate6.py "$DENSE_PACK" survey-first.bin survey-results \
+  --survey --later "$STRATA_HC_GATE6_SURVEY/survey.bin"
+```
+
+Survey mode writes only a private `report.json`. It fits the six-coordinate
+basis for each gate from the first snapshot. It scores the forward and
+reverse maps on later rows, and separately scores the most correlated
+pair of scalar projections selected on the first snapshot. Scores for one
+direction can be much higher than those for the complete code. Neither is a
+measurement of output accuracy or time saved.
+
 ## Verification
 
 Run `./tools/check` for loader, checkpoint and fitter tests. Build and run

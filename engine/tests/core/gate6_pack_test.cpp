@@ -20,7 +20,16 @@ static int failures = 0;
 
 int main() {
     const auto off = Gate6Set::read(nullptr, nullptr);
-    CHECK(!off.enabled && off.error.empty() && off.learn.empty());
+    CHECK(!off.enabled && off.error.empty() && off.learn.empty() && off.survey.empty());
+    CHECK(off.sample_count() == 5 && off.pack_offset() == 0);
+    const auto survey = Gate6Set::read(nullptr, nullptr, "survey");
+    CHECK(!survey.enabled && survey.learn.empty() && survey.survey == "survey");
+    CHECK(survey.sample_count() == 28 && survey.sample_first() == 34);
+    CHECK(survey.sample_index(33, 1) < 0 && survey.sample_index(34, 0) == 0);
+    CHECK(survey.sample_index(47, 1) == 27 && survey.sample_index(48, 0) == 28);
+    CHECK(survey.pack_offset() == 22);
+    for (int i = 0; i < survey.sample_count(); ++i)
+        CHECK(survey.pack_offset() + Gate6Set::index(34 + i / 2, i % 2) == i);
     const auto train = Gate6Set::read("", "learn");
     CHECK(!train.enabled && train.error.empty() && train.learn == "learn");
 
@@ -58,6 +67,9 @@ int main() {
     CHECK(set.enabled && set.error.empty() && set.learn == "learn");
     // Python FNV-1a of struct.pack("<5Q", *payload_checksums) in label order.
     CHECK(set.identity == 0xd91c8291fd8bc9fdull);
+    const auto both = Gate6Set::read(dir.string().c_str(), "learn", "survey");
+    CHECK(both.enabled && both.identity == set.identity && both.learn == set.learn);
+    CHECK(both.sample_count() == 28 && both.sample_index(47, 0) == 26);
     for (int i = 0; i < 5; ++i) {
         CHECK(Gate6Set::index(45 + i / 2, i % 2) == i);
         const auto& pack = set.packs[i];

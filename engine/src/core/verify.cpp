@@ -933,22 +933,22 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 bool Verifier::init_gate6(const WeightTable& wt, const ModelGeometry& g, std::string& err) {
     const auto& cfg = Gate6Set::configured();
     if (!cfg.error.empty()) { err = cfg.error; return false; }
-    if (!cfg.enabled && cfg.learn.empty()) return true;
-    if (g.n_layers != 48 || (lb_ > Gate6Set::first && lb_ <= Gate6Set::last)) {
-        err = "Gate6 requires layers 45 through 47 on the same Flash-Next stage";
+    if (!cfg.enabled && cfg.learn.empty() && cfg.survey.empty()) return true;
+    if (g.n_layers != 48 || lb_ > cfg.sample_first()) {
+        err = "Gate6 requires layers " + std::to_string(cfg.sample_first()) + " through 47 on the same Flash-Next stage";
         return false;
     }
-    if (le_ <= Gate6Set::first) return true;
+    if (le_ <= cfg.sample_first()) return true;
 #if STRATA_CUDA_Q6_HEAD
-    constexpr int n = Gate6Set::count;
+    const int n = cfg.sample_count();
     if (le_ <= Gate6Set::last || !strata::kernels::fused_gr_gate6_supported()) {
-        err = "Gate6 requires a single-target SM86 build and the final three layers together";
+        err = "Gate6 requires a single-target SM86 build and the selected layers together";
         return false;
     }
     std::vector<unsigned char> raw(Gate6Pack::matrix_bytes);
-    std::array<uint64_t, n> matrices{};
+    std::array<uint64_t, Gate6Set::survey_count> matrices{};
     for (int i = 0; i < n; ++i) {
-        const auto name = "blk." + std::to_string(Gate6Set::first + i / 2) + (i % 2 ? ".hc_ffn_" : ".hc_attn_");
+        const auto name = "blk." + std::to_string(cfg.sample_first() + i / 2) + (i % 2 ? ".hc_ffn_" : ".hc_attn_");
         const auto* up = wt.find(name + "up.weight");
         const auto* down = wt.find(name + "down.weight");
         if (!up || !down || !up->hc_q8 || !down->hc_q8 ||
@@ -959,12 +959,13 @@ bool Verifier::init_gate6(const WeightTable& wt, const ModelGeometry& g, std::st
             return false;
         }
         matrices[i] = Gate6Pack::fingerprint(raw.data(), raw.size());
-        if (cfg.enabled && matrices[i] != cfg.packs[i].matrix) {
+        const int pack = i - cfg.pack_offset();
+        if (cfg.enabled && pack >= 0 && pack < Gate6Set::count && matrices[i] != cfg.packs[pack].matrix) {
             err = "Gate6 calibration does not match the active Q8 up matrix for " + name;
             return false;
         }
     }
-    const size_t table_bytes = cfg.enabled ? n * Gate6Set::bytes : 0;
+    const size_t table_bytes = cfg.enabled ? Gate6Set::count * Gate6Set::bytes : 0;
     if (cudaMalloc((void**)&gate6_, table_bytes + n * sizeof(*gate6_count_)) != cudaSuccess) {
         err = "Gate6 allocation failed";
         return false;
@@ -975,7 +976,7 @@ bool Verifier::init_gate6(const WeightTable& wt, const ModelGeometry& g, std::st
         return false;
     }
     if (cfg.enabled) {
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < Gate6Set::count; ++i) {
             if (cudaMemcpy(gate6_ + i * Gate6Set::bytes / sizeof(float), cfg.packs[i].table.data(),
                            Gate6Set::bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "Gate6 upload failed";
@@ -983,19 +984,31 @@ bool Verifier::init_gate6(const WeightTable& wt, const ModelGeometry& g, std::st
             }
         }
     }
-    if (!cfg.learn.empty()) {
+    if (!cfg.learn.empty() || !cfg.survey.empty()) {
         if (!mapped(n * Gate6Set::sample_stride * sizeof(float), (void**)&h_gate6_, (void**)&m_gate6_)) {
             err = "Gate6 calibration buffer allocation failed";
             return false;
         }
-        // All verifier instances share a single writer. Each has its own graph
-        // buffers, including the two overlapped solo pipeline windows.
-        const auto binding = Gate6Pack::fingerprint(matrices.data(), sizeof(matrices));
+    }
+    // Each file has one worker across verifiers. The wider survey must not
+    // change the binding or the order of the five learning matrices.
+    if (!cfg.learn.empty()) {
+        const auto binding = Gate6Pack::fingerprint(matrices.data() + cfg.pack_offset(),
+                                                     Gate6Set::count * sizeof(uint64_t));
         static Gate6Stats stats(cfg.learn, binding);
         static std::string failure;
         static const bool started = stats.start(failure);
         if (!started) { err = failure; return false; }
         gate6_stats_ = &stats;
+    }
+    if (!cfg.survey.empty()) {
+        const auto binding = Gate6Pack::fingerprint(matrices.data(), sizeof(matrices));
+        static Gate6Survey survey(cfg.survey, binding);
+        static std::string failure;
+        static const bool started = survey.start(failure);
+        if (!started) { err = failure; return false; }
+        gate6_survey_ = &survey;
+        std::fprintf(stderr, "strata verify: Gate6 survey CUDA%d, layers 34-47, %d reads\n", device_, n);
     }
     std::fprintf(stderr, "strata verify: Gate6 on CUDA%d, five reads 45-47, pack %016llx, learning %s\n",
                  device_, (unsigned long long)cfg.identity, gate6_stats_ ? "on" : "off");
@@ -1008,10 +1021,11 @@ bool Verifier::init_gate6(const WeightTable& wt, const ModelGeometry& g, std::st
 
 // Called after the existing completion fence. Never wait for a training job.
 void Verifier::finish_gate6() {
-    if (gate6_stats_) {
-        const float* rows[Gate6Set::count];
+    if (gate6_stats_ || gate6_survey_) {
+        const auto& cfg = Gate6Set::configured();
+        const float* rows[Gate6Set::survey_count];
         unsigned long long mark = 0;
-        for (int i = 0; i < Gate6Set::count; ++i) {
+        for (int i = 0; i < cfg.sample_count(); ++i) {
             const auto* header = h_gate6_ + i * Gate6Set::sample_stride;
             unsigned long long current;
             std::memcpy(&current, header, sizeof(current));
@@ -1020,10 +1034,13 @@ void Verifier::finish_gate6() {
             rows[i] = header + 2;
         }
         gate6_seen_ = mark;
-        if (!gate6_stats_->offer(rows)) return;
+        const bool learned = gate6_stats_ && gate6_stats_->offer(rows + cfg.pack_offset());
+        if (!gate6_survey_ && !learned) return;
+        if (gate6_survey_ && !gate6_survey_->offer(rows)) return;
         if (!gate6_reported_) {
             gate6_reported_ = true;
-            std::fprintf(stderr, "strata verify: Gate6 CUDA%d sampled all five reads at row %llu\n", device_, mark);
+            std::fprintf(stderr, "strata verify: Gate6 CUDA%d sampled all %d reads at row %llu\n",
+                         device_, cfg.sample_count(), mark);
         }
     } else if (!gate6_reported_) {
         gate6_reported_ = true;
@@ -1858,9 +1875,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
                 if (gate6_count_) {
-                    const int i = Gate6Set::index((int)l, half);
-                    if (i >= 0 && i < Gate6Set::count) {
-                        if (Gate6Set::configured().enabled) a.gate6 = gate6_ + i * Gate6Set::bytes / sizeof(float);
+                    const auto& cfg = Gate6Set::configured();
+                    const int i = cfg.sample_index((int)l, half);
+                    if (i >= 0 && i < cfg.sample_count()) {
+                        const int pack = Gate6Set::index((int)l, half);
+                        if (cfg.enabled && pack >= 0 && pack < Gate6Set::count)
+                            a.gate6 = gate6_ + pack * Gate6Set::bytes / sizeof(float);
                         a.gate6_count = gate6_count_ + i;
                         if (m_gate6_) a.gate6_sample = m_gate6_ + i * Gate6Set::sample_stride;
                     }

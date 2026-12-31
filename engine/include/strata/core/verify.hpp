@@ -45,6 +45,7 @@
 
 namespace strata::core {
 class Gate6Stats;
+class Gate6Survey;
 struct ReplayCache;
 struct ExpertReplay;
 struct BatchSampling;
@@ -721,6 +722,7 @@ private:
     float* h_gate6_ = nullptr;
     float* m_gate6_ = nullptr;
     Gate6Stats* gate6_stats_ = nullptr;
+    Gate6Survey* gate6_survey_ = nullptr;
     unsigned long long gate6_seen_ = 0;
     bool gate6_reported_ = false;
     bool init_gate6(const WeightTable& wt, const ModelGeometry& g, std::string& err);

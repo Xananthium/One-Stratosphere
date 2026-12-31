@@ -5333,7 +5333,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: STRATA_HC_GATE6: %s\n", gate6.error.c_str());
         return 2;
     }
-    if (gate6.enabled || !gate6.learn.empty()) {
+    if (gate6.enabled || !gate6.learn.empty() || !gate6.survey.empty()) {
 #if STRATA_CUDA_Q6_HEAD
         const bool compatible = strata::kernels::fused_gr_gate6_supported() &&
             strata::core::NativeDense::hc_q8_requested() && !o.native_dense_gguf.empty() && !o.no_fused_gr;

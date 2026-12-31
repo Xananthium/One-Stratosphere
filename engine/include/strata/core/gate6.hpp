@@ -65,17 +65,28 @@ struct Gate6Pack {
 
 struct Gate6Set {
     static constexpr int first = 45, last = 47, count = 5;
+    // Survey both reads of each layer on the final stage of the 17,34 split.
+    // The approximation remains confined to the original five reads.
+    static constexpr int survey_first = 34, survey_count = 2 * (last - survey_first + 1);
+    static constexpr int survey_offset = 2 * (first - survey_first);
+    static_assert(survey_offset + count <= survey_count);
     static constexpr int sample_stride = 2 + Gate6Pack::low + Gate6Pack::width;
     static constexpr int index(int layer, int half) { return (layer - first) * 2 + half; }
     static constexpr size_t bytes = (Gate6Pack::slots + Gate6Pack::width) * sizeof(float);
     std::array<Gate6Pack, count> packs;
-    std::string learn, error;
+    std::string learn, survey, error;
     bool enabled = false;
     uint64_t identity = 0;
 
-    static Gate6Set read(const char* dir, const char* train) {
+    int sample_first() const { return survey.empty() ? first : survey_first; }
+    int sample_count() const { return survey.empty() ? count : survey_count; }
+    int sample_index(int layer, int half) const { return 2 * (layer - sample_first()) + half; }
+    int pack_offset() const { return survey.empty() ? 0 : survey_offset; }
+
+    static Gate6Set read(const char* dir, const char* train, const char* observe = nullptr) {
         Gate6Set out;
         if (train) out.learn = train;
+        if (observe) out.survey = observe;
         if (!dir || !*dir) return out;
         std::array<uint64_t, count> ids{};
         for (int i = 0; i < count; ++i) {
@@ -92,7 +103,8 @@ struct Gate6Set {
         return out;
     }
     static const Gate6Set& configured() {
-        static const auto set = read(std::getenv("STRATA_HC_GATE6"), std::getenv("STRATA_HC_GATE6_LEARN"));
+        static const auto set = read(std::getenv("STRATA_HC_GATE6"), std::getenv("STRATA_HC_GATE6_LEARN"),
+                                     std::getenv("STRATA_HC_GATE6_SURVEY"));
         return set;
     }
 };

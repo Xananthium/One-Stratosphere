@@ -1,5 +1,6 @@
 // SM86 Flash-Next Q8_0 HC read with synthetic weights. Check both up
 // projections against independent CPU dots and time fixed-input replays.
+#include "strata/core/gate6.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -171,7 +172,8 @@ int main() {
     Device<Output> out(W);
     Sample* captured;
     float* mapped;
-    constexpr int gates = 5;
+    using strata::core::Gate6Set;
+    constexpr int gates = Gate6Set::survey_count;
     check(cudaHostAlloc(reinterpret_cast<void**>(&captured), gates * sizeof(Sample), cudaHostAllocMapped));
     check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), captured, 0));
     Device<float> wn(norm), model(pack), scratch(W * D), lo(W * LR);
@@ -302,9 +304,9 @@ int main() {
         }
         if (us[1] > 0) std::printf("Q8_0 HC + Q8_1 warm graph T=%d full %.2f us gate6 %.2f us\n", n, us[0], us[1]);
     }
-    // Replay five consecutive reads with distinct input permutations. All
-    // slots must rotate together, including the second slice of a wide read.
-    for (int arm : {0, 1}) {
+    // All 28 surveyed reads must rotate together, including the second
+    // slice of a wide read. Only the five deployed reads get fitted weights.
+    for (int width : {4, 6, 8, W}) for (int arm : {0, 1}) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         check(cudaMemsetAsync(count.p, 0, gates * sizeof(*count.p), s));
@@ -312,25 +314,27 @@ int main() {
         check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
         for (int g = 0; g < gates; ++g) {
             for (int t = 0; t < W; ++t) {
-                const int i = (t + g) % W;
+                const int i = (g + (g < W ? t : W - t)) % W;
                 args[t].R = input.p[i].r;
                 args[t].bo_prev = input.p[i].bo;
                 args[t].inj_prev = input.p[i].prev;
-                args[t].gate6 = arm ? model.p : nullptr;
+                const int pack = g - Gate6Set::survey_offset;
+                args[t].gate6 = arm && pack >= 0 && pack < Gate6Set::count ? model.p : nullptr;
             }
             args[0].gate6_count = count.p + g;
             args[0].gate6_sample = mapped + g * (2 + LR + D);
             check(cudaMemsetAsync(counters.p, 0, N / 32 * sizeof(unsigned), s));
-            fused_gr_read_multi(args, W, scratch.p, s);
+            fused_gr_read_multi(args, width, scratch.p, s);
         }
         check(cudaStreamEndCapture(s, &graph));
         check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         for (int r = 0; r < 17; ++r) {
             check(cudaGraphLaunch(exec, s));
             check(cudaStreamSynchronize(s));
-            const int row = ((r + 1) * W - 1) / 17 * 17;
+            const int row = ((r + 1) * width - 1) / 17 * 17;
+            const int slot = row % width;
             for (int g = 0; g < gates; ++g) {
-                const auto& x = samples[(row + g) % W];
+                const auto& x = samples[(g + (g < W ? slot : W - slot)) % W];
                 if (captured[g].end != static_cast<unsigned>(row + 1)) return 3;
                 for (int i = 0; i < LR + D; ++i) {
                     const float diff = i < LR ? captured[g].lo[i] - x.lo[i] : captured[g].xn[i-LR] - x.xn[i-LR];
