@@ -172,8 +172,12 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     const k::QsaKeys keys{c.paged ? scattered : dp, pages};
     unsigned long long st0[tp::kStatCount];
     k::qsa_two_pass_stats(st0, true, nullptr);   // zero the counters
+    // Exercise a conservative active bound on a short prefix in recycled scratch.
+    const bool short_prefix = last_nbid < 1024 && max_blocks > 1024;
+    if (short_prefix) ck(cudaMemset(scratch, 1, sbytes));
+    const int64_t bound = short_prefix ? max_blocks : active;
     if (!k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
-        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active, two_ids, cap)) {
+        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, bound, two_ids, cap)) {
         std::fprintf(stderr, "FAIL: the two-pass scorer did not run (ctx %lld)\n", (long long) c.ctx);
         return false;
     }
@@ -195,6 +199,7 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     const bool geometry = tp::requested_from(std::getenv("STRATA_SELECT_GEOMETRY"));
     const bool compact = tp::requested_from(std::getenv("STRATA_SELECT_COMPACT")) && !std::getenv("STRATA_TOPK_OLD");
     bool geo_ok = st[tp::kChkGeoBad] == 0 && st[tp::kGeoReject] <= st[tp::kGeoEligible];
+    if (short_prefix) geo_ok = geo_ok && st[tp::kGeoCalls] == 0;
     if (compact && !st[tp::kStFullTiles] && st[tp::kStQueries])
         geo_ok = geo_ok && st[tp::kFinalQueries] == st[tp::kStQueries] && st[tp::kFinalBlocks] > 0;
     if (!compact || c.kind == kEqual) geo_ok = geo_ok && !st[tp::kFinalQueries];

@@ -4212,6 +4212,11 @@ bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t
     if (!qsa_two_pass_on() || !tp_device_ok() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
     const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks));
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
+    // active_blocks can overestimate the visible range. Clear stale state when the keys
+    // cannot populate the minimum number of pages, even if the scorer launches the screen.
+    if (L.state && n_blocks < 32 * TC_NB &&
+        cudaMemsetAsync(static_cast<uint8_t*>(scratch) + L.state, 0, sizeof(GeoState), (cudaStream_t) stream) != cudaSuccess)
+        return false;
     if (n_blocks <= 0) return true;
     float2* kn = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + L.kn);
     tp_keys_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(pooled, n_blocks, kn);
