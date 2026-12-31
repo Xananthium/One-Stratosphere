@@ -14653,7 +14653,7 @@ int main(int argc, char** argv) {
                 const auto& gate = strata::core::Gate6Set::configured();
                 if (gate.enabled) c.switches.emplace_back("hc_gate6_q8_v1", static_cast<int64_t>(gate.identity));
                 if (const auto* path = std::getenv("STRATA_EXIT_LEARN"); path && *path)
-                    c.switches.emplace_back("routed_exit_0_47_v1", 1);
+                    c.switches.emplace_back("routed_exit_0_47_v2", 1);
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -19685,7 +19685,7 @@ int main(int argc, char** argv) {
                 // Commit each stage's actual saved layout. Only the last stage
                 // computed a single window from the two inputs.
                 const auto commit = [&](const PGroup& group, int n) {
-                    return stage_verifier(k).batch_commit_rows(group.rows, n, group.hbase, keep.data(), group.tok, group.pos, err, &vk);
+                    return stage_verifier(k).batch_commit_rows(group.rows, n, group.hbase, keep.data(), group.tok, group.pos, err);
                 };
                 const auto* tail = k + 1 < n_pipe ? G.tail : nullptr;
                 if (!commit(G, G.S - (tail ? tail->S : 0)) || (tail && !commit(*tail, tail->S))) {

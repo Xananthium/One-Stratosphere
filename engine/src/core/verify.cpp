@@ -3040,7 +3040,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
 #if STRATA_CUDA_Q6_HEAD
             if (exits_) {
                 auto finish = [&](bool covered) {
-                    exit_learner::settle(exits_, nullptr, indexed.slots, indexed.begin, T, cs, covered);
+                    exit_learner::settle(exits_, indexed.slots, indexed.begin, T, cs, covered);
                 };
                 if (!modes) finish(gpu_only);
                 else if (!modes->section(cs, true, [&]{ finish(true); }, err) ||
@@ -3189,7 +3189,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
 #if STRATA_REPLAY_BINDINGS && STRATA_CUDA_Q6_HEAD
         if (exits_ && packed) {
             auto finish = [&](bool covered) {
-                exit_learner::settle(exits_, head_logits_, indexed.slots, indexed.begin, T, cs, covered);
+                exit_learner::settle(exits_, indexed.slots, indexed.begin, T, cs, covered);
             };
             if (!modes) finish(gpu_only);
             else if (!modes->section(cs, true, [&]{ finish(true); }, err) ||
@@ -5473,7 +5473,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 }
 
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                                 const int64_t* pos, std::string& err, const Verifier* teacher) {
+                                 const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     if (S < 1 || hbase < 0 || hbase > dc_rows_ - S) { err = "verify: a commit outside the saved rows"; return false; }
     auto& pending = dc_pending_[(size_t) hbase];
@@ -5498,14 +5498,6 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         c[1] = n - 1;
         for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
     }
-#if STRATA_CUDA_Q6_HEAD
-    if (exits_) {
-        if (!teacher || !teacher->exits_) { err = "missing routed exit teacher"; return false; }
-        strata::kernels::exit_learner::relay(exits_, teacher->exits_, rows, S);
-    }
-#else
-    (void)teacher;
-#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }

@@ -1,6 +1,6 @@
 # Transfer routed expert learning between pipeline layouts
 
-Run the utility on a consistent, offline copy of the stage checkpoints. It uses the same V1 layout and checkpoint key as the CUDA learner. The host must be little-endian POSIX with a C++17 compiler and a destination filesystem that supports hard links. It does not require CUDA.
+Run the utility on a consistent, offline copy of the stage checkpoints. It uses the same v2 action payload, OSEXIT01 file header and checkpoint key as the CUDA learner. The host must be little-endian POSIX with a C++17 compiler and a destination filesystem that supports hard links. It does not require CUDA.
 
 The lab split uses layers 0–23 and 24–47. The home split uses 0–16, 17–33 and 34–47. Pass each file prefix without its layer suffix. Use a fresh destination prefix in a private directory. The tool never replaces an existing file.
 
@@ -27,7 +27,7 @@ python3 - "$LAB_PREFIX" "$RETURN_PREFIX" <<'PY'
 import pathlib, sys
 for suffix in ('.0-23', '.24-47'):
     src, dst = [pathlib.Path(p + suffix).read_bytes() for p in sys.argv[1:]]
-    assert len(src) == len(dst) == 32 + 2704064
+    assert len(src) == len(dst) == 32 + 2704544
     assert src[:24] == dst[:24]             # version, key and size
     assert dst[32:32+608] == bytes(608)     # new telemetry
     assert src[32+608:] == dst[32+608:]     # classifier and response state

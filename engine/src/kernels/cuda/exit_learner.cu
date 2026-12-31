@@ -1,4 +1,4 @@
-// Online estimates of the final margin in each routed FFN's input space.
+// Learn each layer's skip probability from its own pre-update reconstruction error.
 #include "strata/kernels/exit_learner.hpp"
 #include "strata/kernels/q6_lookup.hpp"
 #include <cuda_fp16.h>
@@ -22,20 +22,19 @@
 
 namespace strata::kernels::exit_learner {
 namespace {
-constexpr int Threads = 256, Chunks = 64;
-constexpr float Cut = 6.f;
+constexpr int Threads = 256;
 
 // Only Parameters is saved. Each ticket belongs to one pending slot+row.
 // Multiple pipeline groups may await different MTP verdicts at once.
 struct Ticket {
     half x[Depths][Width];
     float predicted[Depths];
+    float2 observation[Depths];
     int mask;
 };
-struct Pair { float a, b; };
 struct Scratch {
-    int skip[Depths][MaxRows];
-    Pair partial[MaxRows][Chunks];
+    int skip[Depths][MaxRows], eligible[MaxRows];
+    Evidence evidence[Depths];
 };
 void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
@@ -55,8 +54,20 @@ __device__ float sum(float x) {
     return x;
 }
 
-__global__ void decide_kernel(const Test* model, int l, const float* input, Ticket* tickets,
-                              const int* slots, const int* begin, int* skip) {
+// A single stochastic policy, decorrelated across layers even if their
+// inputs coincide. Uses no sampler RNG state. A draw below the learned
+// probability omits all routed experts for precisely this row and layer.
+__device__ float draw(Count rows, int layer, int slot_row) {
+    unsigned x = unsigned(rows) ^ (unsigned(rows >> 32) * 0x85ebca6bu);
+    x ^= unsigned(layer + 1) * 0x9e3779b9u ^ unsigned(slot_row + 1) * 0xc2b2ae35u;
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return float((x ^ (x >> 16)) >> 8) * 0x1p-24f;
+}
+
+__global__ void decide_kernel(const Parameters* params, int l, int layer, const float* input,
+                              Ticket* tickets, const int* slots, const int* begin, int* skip) {
+    const auto* model = &params->test[l];
     const int t = blockIdx.x;
     auto& row = tickets[ticket(slots, begin, t)];
     float norm = 0, dot = 0;
@@ -72,65 +83,51 @@ __global__ void decide_kernel(const Test* model, int l, const float* input, Tick
         row.x[l][d] = __float2half_rn(x[d] * inv);
     if (!threadIdx.x) {
         row.predicted[l] = forecast;
-        skip[t] = isfinite(forecast) && forecast > Cut;
+        skip[t] = isfinite(forecast) && forecast > draw(params->stats.rows, layer, ticket(slots, begin, t));
     }
 }
 
-// Two greatest scores including ties. No token identities are retained.
-__device__ Pair add(Pair p, float x) {
-    return {fmaxf(p.a, x), fmaxf(p.b, fminf(p.a, x))};
-}
-__device__ Pair warp_pair(Pair p) {
-    for (int i = 16; i; i /= 2) {
-        float a = __shfl_xor_sync(~0u, p.a, i);
-        float b = __shfl_xor_sync(~0u, p.b, i);
-        p = add(add(p, a), b);
-    }
-    return p;
-}
-__global__ void leaders(const float* scores, Scratch* s) {
-    __shared__ Pair top[Threads/32];
-    const int t = blockIdx.y;
-    Pair p{-INFINITY, -INFINITY};
-    for (int j = blockIdx.x * Threads + threadIdx.x; j < q6_lookup::vocab; j += Threads * Chunks)
-        p = add(p, scores[t * q6_lookup::vocab + j]);
-    p = warp_pair(p);
-    if (!(threadIdx.x % 32)) top[threadIdx.x / 32] = p;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        p = warp_pair(threadIdx.x < Threads / 32 ? top[threadIdx.x] : Pair{-INFINITY, -INFINITY});
-        if (!threadIdx.x) s->partial[t][blockIdx.x] = p;
-    }
-}
-
-__global__ void record(Scratch* s, Ticket* tickets, const int* slots, const int* begin,
-                       float* margins, int layers, bool covered) {
-    const int t = blockIdx.x, i = ticket(slots, begin, t);
-    if (margins) {
-        Pair p = s->partial[t][threadIdx.x], q = s->partial[t][threadIdx.x + 32];
-        p = warp_pair(add(add(p, q.a), q.b));
-        if (!threadIdx.x) margins[i] = p.b > -3.e30f ? p.a - p.b : -1.f;
-    }
-    if (!threadIdx.x) {
+// One warp per row and layer. A score of zero means predicting this
+// contribution cost as much squared error as a typical full routed write.
+// Save compact evidence before the next pipeline group reuses the scratch.
+__global__ void record(const Scratch* s, Ticket* tickets, const Test* tests, const int* slots,
+                       const int* begin, int layers, bool covered) {
+    const int t = blockIdx.x, l = blockIdx.y, lane = threadIdx.x;
+    auto& row = tickets[ticket(slots, begin, t)];
+    if (!l && !lane) {
         int mask = 0;
         if (covered)
-            for (int l = 0; l < layers; ++l) mask |= s->skip[l][t] << l;
-        tickets[i].mask = covered ? mask : -1;
+            for (int j = 0; j < layers; ++j) mask |= s->skip[j][t] << j;
+        row.mask = covered ? mask : -1;
+    }
+    if (!covered || s->skip[l][t]) return;
+    float power = 0.f, loss = 0.f;
+    for (int i = lane; i < Warps; i += 32) {
+        float2 e = s->evidence[l].partial[t][i];
+        power += e.x;
+        loss += e.y;
+    }
+    for (int j = 16; j; j >>= 1) {
+        power += __shfl_down_sync(~0u, power, j);
+        loss += __shfl_down_sync(~0u, loss, j);
+    }
+    if (!lane) {
+        const double energy = tests[l].energy;
+        const float quality = energy > 0. ? float((energy - loss) / (energy + loss)) : 0.f;
+        row.observation[l] = make_float2(isfinite(loss) ? power : -1.f, quality);
     }
 }
 
-// Only the accepted prefix of each indexed run trains the margin tests.
-// The last stage's raw margin came back with the speculative verdict.
-// One CTA reads the host mailbox once, irrespective of the layer count.
+// Only the accepted prefix trains the action predictor. Substituted rows
+// have no observed error and are excluded from that layer's gradient.
 __global__ void grade(Statistics* stats, const Ticket* tickets, const int* slots, const int* begin,
-                      const int* verdict, int stride, int n, int layers, const float* margins, float* labels) {
+                      const int* verdict, int stride, int n, int layers, int* eligible) {
     const int t = threadIdx.x;
     if (t >= n) return;
     int i = ticket(slots, begin, t), mask = tickets[i].mask;
     int len = verdict[slots[t] * stride], offset = t - begin[t];
-    float y = margins[i];
-    bool keep = offset < len && mask >= 0 && isfinite(y) && y >= 0;
-    labels[t] = keep ? y : -1.f;
+    bool keep = offset < len && mask >= 0;
+    eligible[t] = keep ? mask : -1;
     if (mask < 0) return;
     if (offset) atomicAdd(&stats->proposed, 1ull);
     if (offset && offset < len) atomicAdd(&stats->accepted, 1ull);
@@ -143,27 +140,33 @@ __global__ void grade(Statistics* stats, const Ticket* tickets, const int* slots
     }
 }
 
-// Mini-batch normalized LMS on features [unit(x), 1/4]. A per-layer
-// prediction is made before routing. The error is only available at commit.
-// The intercept has 1/16 the update power of the direction features.
+// Mini-batch normalized LMS on features [unit(x), 1/4]. The intercept
+// has 1/16 the update power of the direction features.
 __global__ void fit(Test* tests, const Ticket* tickets, const int* slots,
-                    const int* begin, int n, const float* labels) {
+                    const int* begin, int n, const int* eligible) {
     const int d = blockIdx.x * Threads + threadIdx.x, l = blockIdx.y;
     float grad = 0, bias = 0;
+    double energy = 0.;
     int count = 0;
     for (int t = 0; t < n; ++t) {
-        if (labels[t] < 0) continue;
+        if (eligible[t] & (1 << l)) continue;
         const auto& row = tickets[ticket(slots, begin, t)];
-        float error = labels[t] - row.predicted[l];
-        if (!isfinite(error)) continue;
+        const float2 observed = row.observation[l];
+        float error = observed.y - row.predicted[l];
+        if (!isfinite(error) || !isfinite(observed.x) || observed.x < 0.f) continue;
         grad = fmaf(error, __half2float(row.x[l][d]), grad);
         bias += error;
+        if (!d) energy += observed.x;
         ++count;
     }
     if (!count) return;
-    const float rate = .5f / (1.0625f * count);
+    const float rate = .25f / (1.0625f * count);
     tests[l].w[d] += rate * grad;
-    if (!d) tests[l].bias += rate * bias / 16.f;
+    if (!d) {
+        tests[l].bias += rate * bias / 16.f;
+        tests[l].observations += count;
+        tests[l].energy += (energy - tests[l].energy * count) / tests[l].observations;
+    }
 }
 }  // namespace
 
@@ -174,7 +177,6 @@ struct Learner {
     Parameters *p = nullptr, *snapshot = nullptr;
     Scratch* scratch = nullptr;
     Ticket* pending = nullptr;
-    float *host = nullptr, *mail = nullptr, *labels = nullptr;
     cudaEvent_t copied = nullptr;
     std::future<void> writer;
     int since = 0;
@@ -185,8 +187,6 @@ struct Learner {
         if (p) cudaFree(p);
         if (scratch) cudaFree(scratch);
         if (pending) cudaFree(pending);
-        if (labels) cudaFree(labels);
-        if (host) cudaFreeHost(host);
         if (snapshot) cudaFreeHost(snapshot);
     }
 };
@@ -229,9 +229,6 @@ Learner* create(const char* path, uint64_t model, int slots, int first, int end,
     check(cudaMalloc(&a->p, sizeof(Parameters)));
     check(cudaMalloc(&a->scratch, sizeof(Scratch)));
     check(cudaMalloc(&a->pending, sizeof(Ticket) * slots * MaxRows));
-    check(cudaMalloc(&a->labels, sizeof(float) * MaxRows));
-    check(cudaHostAlloc(&a->host, sizeof(float) * slots * MaxRows, cudaHostAllocMapped));
-    check(cudaHostGetDevicePointer(&a->mail, a->host, 0));
     check(cudaEventCreateWithFlags(&a->copied, cudaEventDisableTiming));
     auto s = static_cast<cudaStream_t>(stream);
     check(cudaMemcpyAsync(a->p, a->snapshot, sizeof(Parameters), cudaMemcpyHostToDevice, s));
@@ -261,39 +258,26 @@ const int* decide(Learner* a, int layer, const float* x, const int* slots,
     int l = layer - a->first;
     auto* skip = a->scratch->skip[l];
     decide_kernel<<<n,Threads,0,static_cast<cudaStream_t>(stream)>>>(
-        &a->p->test[l], l, x, a->pending, slots, begin, skip);
+        a->p, l, layer, x, a->pending, slots, begin, skip);
     return skip;
 }
 
 void replace(Learner* a, int layer, const float* x, float* parts, const float* weights, int n, void* stream) {
     int l = layer - a->first;
-    respond(a->p->response + l, x, parts, weights, a->scratch->skip[l], n, static_cast<cudaStream_t>(stream));
+    respond(a->p->response + l, &a->scratch->evidence[l], x, parts, weights,
+            a->scratch->skip[l], n, static_cast<cudaStream_t>(stream));
 }
 
-void settle(Learner* a, const float* logits, const int* slots, const int* begin,
-            int n, void* stream, bool covered) {
-    auto s = static_cast<cudaStream_t>(stream);
-    if (logits) leaders<<<dim3(Chunks,n),Threads,0,s>>>(logits, a->scratch);
-    record<<<n,32,0,s>>>(a->scratch, a->pending, slots, begin, logits ? a->mail : nullptr, a->layers, covered);
-}
-
-// Host-side verdict. The last stage has completed its save graph. All
-// stages address the same slot and within-slot ordinal, even for merged
-// final windows. Only the next launch of this slot reuses its mailbox.
-void relay(Learner* a, const Learner* last, const int* slots, int n) {
-    if (a == last) return;
-    for (int t = 0, first = 0; t < n; ++t) {
-        if (t && slots[t] != slots[t-1]) first = t;
-        int i = slots[t] * MaxRows + t - first;
-        a->host[i] = last->host[i];
-    }
+void settle(Learner* a, const int* slots, const int* begin, int n, void* stream, bool covered) {
+    record<<<dim3(n,a->layers),32,0,static_cast<cudaStream_t>(stream)>>>(
+        a->scratch, a->pending, a->p->test, slots, begin, a->layers, covered);
 }
 
 void commit(Learner* a, const int* slots, const int* begin, const int* verdict, int stride, int n, void* stream) {
     auto s = static_cast<cudaStream_t>(stream);
     grade<<<1,32,0,s>>>(&a->p->stats, a->pending, slots, begin, verdict, stride,
-                          n, a->layers, a->mail, a->labels);
-    fit<<<dim3(Width/Threads,a->layers),Threads,0,s>>>(a->p->test,a->pending,slots,begin,n,a->labels);
+                          n, a->layers, a->scratch->eligible);
+    fit<<<dim3(Width/Threads,a->layers),Threads,0,s>>>(a->p->test,a->pending,slots,begin,n,a->scratch->eligible);
 }
 
 // Poll without waiting on the serving stream or filesystem. One in-flight

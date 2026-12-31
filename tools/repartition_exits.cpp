@@ -65,13 +65,15 @@ void validate(const Parameters& p, int layers) {
     for (int i = 0; i < layers; ++i) {
         const auto& t = p.test[i];
         const auto& r = p.response[i];
-        if (!std::isfinite(t.bias)) throw std::runtime_error("invalid margin bias");
+        if (!std::isfinite(t.bias) || !std::isfinite(t.energy) || t.energy < 0 ||
+            !std::isfinite(t.observations) || t.observations < 0 || std::floor(t.observations) != t.observations)
+            throw std::runtime_error("invalid action learner");
         for (int d = 0; d < Width; ++d) {
             if (!std::isfinite(t.w[d]) || !std::isfinite(r.count[d]) ||
                 r.count[d] < 0 || std::floor(r.count[d]) != r.count[d] ||
                 !std::isfinite(r.mean_x[d]) || !std::isfinite(r.mean_y[d]) ||
                 !std::isfinite(r.xx[d]) || r.xx[d] < 0 || !std::isfinite(r.xy[d]))
-                throw std::runtime_error("invalid response or margin coefficient");
+                throw std::runtime_error("invalid response or action coefficient");
         }
     }
 }
@@ -143,7 +145,7 @@ int main(int argc, char** argv) try {
     if (before != after && !allow) throw std::runtime_error("gate change requires --allow-gate-change");
     const auto header = read_pack(args["--q6"]);
     std::ostringstream record;
-    record << "format=OSEXIT01\nfrom=" << args["--from"] << "\nweights=" << hex64(header.weights)
+    record << "format=OSEXIT01\nlearner=2\nfrom=" << args["--from"] << "\nweights=" << hex64(header.weights)
            << "\nq6_payload=" << hex64(header.payload) << "\nsource_gate=" << hex64(before)
            << "\ntarget_gate=" << hex64(after) << "\nchanged_gate=" << (before != after)
            << "\nallow_gate_change=" << allow << "\ntelemetry=reset\n";
