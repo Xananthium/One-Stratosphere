@@ -1458,7 +1458,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
-    // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
+    // Full-window publication waits for the host verdict and snapshot fence.
     const bool self_commit = T == 1 && !always_publish_ && !pl_mode_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
     const bool mapped = staging_deferred_ && mapped_arena_;
     const bool gpu_only = mapped && gpu_only_batch_ && !modes;
@@ -4900,6 +4900,9 @@ bool Verifier::init_deferred_commit(int rows, std::string& err, bool batch_sampl
         replay_ = std::make_shared<ReplayCache>();
         replay_->packed = packed;
         replay_->updates = strata::kernels::GdnReplay::view(updates, nG, rows, C, g.ssm_k_heads, HV);
+        // Packed slots are leased through retirement. A one-row slot has no
+        // proposal to reject, so the matrix computed in verification is final.
+        replay_->updates.commit_single_matrix = packed;
         // Fixed device addresses. Save the slot map and offsets with the
         // deferred inputs until the final stage picks the prefix.
         auto* bases = reinterpret_cast<strata::kernels::GdnSlot*>(p);

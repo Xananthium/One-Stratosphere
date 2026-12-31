@@ -55,6 +55,8 @@ struct GdnReplay {
     float* delta = nullptr;  // solved update, once per value column
     float* decay = nullptr;  // exp(gate), once per value head
     int rows = 0;            // reserved rows per layer
+    // Both graphs must use the same setting. Requires exclusive slots and keep >= 1.
+    bool commit_single_matrix = false;
 
     static constexpr uint64_t floats(uint64_t count, int channels, int hk, int hv) {
         return count * (channels + (hk + hv) * head_size + hv);
@@ -68,7 +70,7 @@ struct GdnReplay {
     GdnReplay layer(int i, int channels, int hk, int hv) const {
         const uint64_t offset = uint64_t(i) * rows;
         return {qkv + offset * channels, key + offset * hk * head_size,
-                delta + offset * hv * head_size, decay + offset * hv, rows};
+                delta + offset * hv * head_size, decay + offset * hv, rows, commit_single_matrix};
     }
 };
 

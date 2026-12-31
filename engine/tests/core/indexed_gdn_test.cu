@@ -164,7 +164,9 @@ int main(int argc, char** argv) {
     auto* table=upload(bases);
     cudaStream_t stream;
     ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-    for (int n=1;n<=batch;++n) {
+    auto* before=data(slots*cells);
+    for (bool single : {false,true}) for (int n=1;n<=batch;++n) {
+        updates.commit_single_matrix=single;
         auto index=GdnIndex::view(table,live,n), commit=GdnIndex::view(table,saved,n);
         index.layer=commit.layer=layer;
         auto verify=capture(stream,[&] {
@@ -207,7 +209,7 @@ int main(int argc, char** argv) {
             ck(cudaMemsetAsync(updates.qkv,0xff,count*4,stream));
             ck(cudaGraphLaunch(verify,stream));
             ck(cudaStreamSynchronize(stream));
-            equal(state,ref,slots*cells,"state before verdict");
+            ck(cudaMemcpy(before,ref,slots*cells*4,cudaMemcpyDeviceToDevice));
             for (int l=0;l<layers;++l) {
                 const auto u=updates.layer(l,C,hk,hv);
                 equal(input+l*batch*C,u.qkv+base*C,n*C,"saved raw QKV");
@@ -231,7 +233,6 @@ int main(int argc, char** argv) {
                     poison(u.decay,hv);
                 }
             }
-            ck(cudaGraphLaunch(apply,stream));
             for (size_t i=1;i<starts.size();++i) {
                 const int f=starts[i-1], b=ids[f], nt=starts[i]-f;
                 float* ph=href_ple+b*HS;
@@ -240,15 +241,23 @@ int main(int argc, char** argv) {
                 for (int l=0;l<layers;++l) {
                     const int row=l*batch+f;
                     float* st=ref+b*cells+layer+l*step;
-                    auto* k=keep+stride*b;
+                    auto* k=mapped+stride*b;
                     gdn_conv_l2_multi(st+S*V,input+row*C,w,href+row*C,C,2*hk,eps,nt,stream);
                     gdn_step_norm_multi(st,href+row*C,C,gate+row*hv,beta+row*hv,z+row*V,gamma,eps,
                                         yref+row*V,hk,hv,nt,nullptr,stream);
                     gdn_conv_commit(st+S*V,input+row*C,C,k,stream);
                     gdn_step_norm_multi(st,href+row*C,C,gate+row*hv,beta+row*hv,z+row*V,gamma,eps,
                                         yref+row*V,hk,hv,nt,k,stream,nt);
+                    if (single && nt==1) {
+                        // Only the mandatory matrix can change before retirement.
+                        ck(cudaMemcpyAsync(before+b*cells+layer+l*step,st,S*V*4,cudaMemcpyDeviceToDevice,stream));
+                        ck(cudaMemsetAsync(updates.layer(l,C,hk,hv).delta+(base+f)*V,0xff,V*4,stream));
+                    }
                 }
             }
+            ck(cudaStreamSynchronize(stream));
+            equal(state,before,slots*cells,"state before verdict");
+            ck(cudaGraphLaunch(apply,stream));
             ck(cudaStreamSynchronize(stream));
             std::vector<int> actual(accepted.size());
             ck(cudaMemcpy(actual.data(),keep,actual.size()*4,cudaMemcpyDeviceToHost));
@@ -267,7 +276,7 @@ int main(int argc, char** argv) {
     }
     ck(cudaFreeHost(verdict));
     ck(cudaStreamDestroy(stream));
-    std::printf("indexed GDN: %d replays bitwise identical including PLE, transfers and partial commits\n",turns*batch);
+    std::printf("indexed GDN: %d replays bitwise identical including PLE, transfers and partial commits\n",2*turns*batch);
 }
 
 // Optional, synthetic --timing only. Compare the full indexed verify/save/commit

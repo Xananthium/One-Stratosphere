@@ -328,7 +328,8 @@ public:
     bool deferred_commit_on() const { return dc_rows_ > 0; }
     bool packed_handoff() const;
     /// The window over the slots `rows` (a slot's rows contiguous) at hand-off rows [hbase, hbase + S), its save right
-    /// behind it, and no commit (batch_commit_rows, after the verdict).  The PLE history advances at the commit.
+    /// behind it. Packed one-row slots can write their final GDN matrix here. All other
+    /// state, including convolution and PLE history, waits for batch_commit_rows.
     /// q[t] is the device distribution that proposed tokens[t+1] in this slot, or null.
     /// A packed final stage may read its last tail_rows from a second completed hand-off.
     bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,

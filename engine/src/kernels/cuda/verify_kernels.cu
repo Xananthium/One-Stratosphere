@@ -550,7 +550,8 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
             y[(size_t) t * value_dim + head * S + col] =
                 (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
     }
-    if (n_keep != nullptr && n > 0) {
+    const bool single = INDEXED && OUT && SAVE && save.commit_single_matrix && T == 1;
+    if (single || (n_keep != nullptr && n > 0)) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
@@ -578,6 +579,9 @@ gdn_indexed_commit_layers_kernel(GdnIndex idx, GdnReplay saved, size_t state_str
         return;
     }
 
+    // Consult the saved layout, not the accepted count. A longer run
+    // whose proposals were all rejected still needs its first update.
+    if (saved.commit_single_matrix && idx.first[blockIdx.y + 1] == first + 1) return;
     const int n = *slot.accepted;
     if (n <= 0) return;
     const int head = tile / REPLAY_TILES;
