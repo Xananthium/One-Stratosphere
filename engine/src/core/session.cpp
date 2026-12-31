@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/indexed_gdn.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -143,6 +144,23 @@ void window_reset(const strata::core::SessionState* ss);   // metal/src/engine/w
 namespace strata::core {
 #endif
 
+void SessionState::flush_gdn(const ModelGeometry& g, void* stream) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (gdn_journal)
+        kernels::gdn_journal_flush(gdn_state, gdn_journal, (int) gdn_alloc, gdn_state_floats(g), stream);
+#else
+    (void) g; (void) stream;
+#endif
+}
+
+void SessionState::clear_gdn_journal(void* stream) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (gdn_journal) kernels::gdn_journal_clear(gdn_journal, (int) gdn_alloc, stream);
+#else
+    (void) stream;
+#endif
+}
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
@@ -165,6 +183,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     }
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    s.clear_gdn_journal(cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -190,7 +209,8 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
 /// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
-void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
+void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, void* stream) {
+    s.flush_gdn(g, stream);
     const strata::kernels::QsaShapes sh = qsa_shapes(g);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
@@ -290,7 +310,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const cudaError_t e = cudaGraphLaunch(gr.execs[l], cs);
         if (e != cudaSuccess) {
@@ -308,7 +328,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         // `pre[l]` then `post[l]`, in the order `session_loop` uses.  The two are ordered on one stream, and
         // `post[l]` reads what `pre[l]` wrote, so they cannot be reordered or run concurrently.
@@ -334,7 +354,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
 
     // Four events PER LAYER rather than four reused ones: reusing them would need a synchronisation after
     // every layer to read them before the next launch overwrote them, and a per-layer sync would report the
@@ -391,7 +411,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
     }
     if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
 
     cudaEvent_t a, b;
     if (cudaEventCreate(&a) != cudaSuccess || cudaEventCreate(&b) != cudaSuccess) {
@@ -431,7 +451,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
     const int64_t n = g.n_layers;
     const size_t r_floats = (size_t) g.hc * (size_t) g.n_embd;
 
@@ -610,7 +630,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     // value, and that is exactly why the buffers are pinned and fixed."  `session_replay` calls `stage_token`;
     // `session_loop` did not.  **A single-token test cannot see a position that never advances** - which is why
     // the whole suite passed while a 20-token prompt rotated every token at position 0.
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
 
     // ---- **THE TOKEN PATH ALLOCATES NOTHING (P2.T10, review finding H3).**
     //
@@ -803,6 +823,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    s.flush_gdn(g, stream);
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -928,7 +949,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
-    stage_token(g, pos, pos_base, s);
+    stage_token(g, pos, pos_base, s, cs);
     doorbell_reset(*s.db);
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }

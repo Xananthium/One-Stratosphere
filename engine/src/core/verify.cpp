@@ -127,6 +127,8 @@ struct ReplayCache {
 #if STRATA_REPLAY_BINDINGS
     const strata::kernels::GdnSlot* states = nullptr;
     strata::kernels::GdnReplay updates;
+    strata::kernels::gdn_budget::Policy* policy = nullptr;
+    ~ReplayCache() { strata::kernels::gdn_budget::destroy(policy); }
     const strata::kernels::QsaSlot* qsa = nullptr;
     strata::kernels::QsaBatch batch(size_t layer, const int32_t* row_ids, int n) const {
         return {qsa + layer*slots, row_ids, n};
@@ -3581,6 +3583,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    ss_->flush_gdn(*g_, cs_);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -3736,6 +3739,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
     Clock::time_point probe_t0 = Clock::now();
     if (!pre) {
+        ss_->flush_gdn(*g_, cs_);
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
@@ -4847,6 +4851,11 @@ bool Verifier::init_deferred_commit(int rows, std::string& err, bool batch_sampl
         (!ple || (ss_->ple.w.key_bf16 && ss_->ple.w.value_bf16 && strata::kernels::ple_native_bf16_enabled() &&
                   strata::kernels::ple_native_postops_enabled()));
     if (packed && ple) HS = strata::kernels::NG_HC_DIM;
+    const bool journal = nG && strata::kernels::gdn_budget::enabled();
+    if (journal && (!packed || g.ssm_k_heads != 16 || HV != 48 || g.ssm_state_size != 128)) {
+        err = "STRATA_GDN_EXPIRY requires packed indexed GDN (16 key heads, 48 value heads, width 128)";
+        return false;
+    }
     const uint64_t update_floats = resident ? strata::kernels::GdnReplay::floats(nG * R, C, g.ssm_k_heads, HV) : 0;
 #else
     constexpr uint64_t update_floats = 0;
@@ -4864,6 +4873,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err, bool batch_sampl
 #if STRATA_REPLAY_BINDINGS
     bytes += nS * sizeof(strata::kernels::GdnSlot) + (GdnIndex::words(max_t_) + 1 + GdnIndex::reserved(rows)) * sizeof(int32_t);
     if (indexed_q4) bytes += nS * nQ * sizeof(strata::kernels::QsaSlot);
+    if (journal) bytes += nG * R * HV * sizeof(strata::kernels::GdnMeasure);
 #endif
     if (cudaMalloc(&dc_arena_, bytes) != cudaSuccess) {
         err = "verify: the saved commit rows (" + std::to_string(bytes >> 20) + " MiB) do not fit";
@@ -4903,12 +4913,28 @@ bool Verifier::init_deferred_commit(int rows, std::string& err, bool batch_sampl
         // Packed slots are leased through retirement. A one-row slot has no
         // proposal to reject, so the matrix computed in verification is final.
         replay_->updates.commit_single_matrix = packed;
+        if (journal) {
+            namespace budget = strata::kernels::gdn_budget;
+            if (!budget::init(replay_->policy, ss_->gdn_ord0, nG, err)) return false;
+            replay_->updates.budget = budget::layer(replay_->policy, ss_->gdn_ord0);
+            replay_->updates.measure = reinterpret_cast<strata::kernels::GdnMeasure*>(p);
+            p += nG * R * HV * sizeof(strata::kernels::GdnMeasure);
+            for (const auto* slot : slots_) {
+                if (!slot->gdn_journal || slot->gdn_alloc != int64_t(nG)) {
+                    err = "verify: missing or incompatible GDN journal";
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "strata verify: GDN journal on CUDA%d, %zu slots, %zu layers, %.1f MiB\n",
+                         device_, size_t(nS), size_t(nG), double(nS * nG * sizeof(strata::kernels::GdnJournal)) / 1048576.);
+        }
         // Fixed device addresses. Save the slot map and offsets with the
         // deferred inputs until the final stage picks the prefix.
         auto* bases = reinterpret_cast<strata::kernels::GdnSlot*>(p);
         std::vector<strata::kernels::GdnSlot> states;
         for (size_t b = 0; b < nS; ++b)
-            states.push_back({slots_[b]->gdn_state, commitd_ + b*CB, slots_[b]->ple_hist});
+            states.push_back({slots_[b]->gdn_state, commitd_ + b*CB, slots_[b]->ple_hist,
+                              static_cast<strata::kernels::GdnJournal*>(slots_[b]->gdn_journal)});
         if (cudaMemcpyAsync(bases, states.data(), states.size()*sizeof(*bases),
                             cudaMemcpyHostToDevice, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: initializing indexed GDN states";
@@ -5570,6 +5596,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+    if (!staging_deferred_ || !replay_) {
+        for (int t = 0; t < S; ++t)
+            if (!t || rows[t] != rows[t-1]) slots_[rows[t]]->flush_gdn(g, cs_);
+    }
     mapped_batch_ = staging_deferred_ && mapped_arena_;
     gpu_only_batch_ = mapped_batch_ && full_coverage_ && !history_->lookahead && !no_capture_;
     if (!mapped_batch_) refresh_ar();
@@ -6402,6 +6432,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    ss_->flush_gdn(*g_, cs_);
     const cudaError_t le = cudaGraphLaunch(ex_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

@@ -38,6 +38,11 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    // Borrowed from the stage’s slot storage. Dense consumers must fold pending updates into
+    // gdn_state on their stream. Replacing that state discards the old updates instead.
+    void* gdn_journal = nullptr;
+    void flush_gdn(const ModelGeometry& g, void* stream) const;
+    void clear_gdn_journal(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;

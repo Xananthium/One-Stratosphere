@@ -27,6 +27,11 @@
 #include <utility>
 #include <vector>
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "gdn_journal_read.cuh"
+#define STRATA_GDN_JOURNAL_CUDA 1
+#endif
+
 namespace strata::kernels {
 namespace {
 
@@ -484,7 +489,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
                                                                       float* __restrict__ y, int h_k, int h_v, int T,
                                                                       const int32_t* __restrict__ n_keep,
                                                                       int t_out_begin, GdnIndex idx = {},
-                                                                      GdnReplay save = {}) {
+                                                                      GdnReplay save = {}, float norm_eps = 1e-6f) {
     size_t saved_first = 0;
     if constexpr (INDEXED) {
         const int group = blockIdx.z, first = idx.first[group];
@@ -498,6 +503,17 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
         if constexpr (SAVE) saved_first = *idx.hbase + first;
         if constexpr (OUT) y += size_t(first) * h_v * S;
         else n_keep = idx.table[slot].accepted;
+#if STRATA_GDN_JOURNAL_CUDA
+        if constexpr (SAVE && OUT) {
+            if (save.measure) {
+                const auto& layer = idx.table[slot].journal[save.local_layer];
+                if (const auto* log = journal::find(layer, blockIdx.x)) {
+                    journal::read(*log, state, hbuf, C, gate, beta, y, T, blockIdx.x, save, saved_first, norm_eps);
+                    return;
+                }
+            }
+        }
+#endif
     }
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][GS_COLS];
@@ -585,6 +601,9 @@ gdn_indexed_commit_layers_kernel(GdnIndex idx, GdnReplay saved, size_t state_str
     const int n = *slot.accepted;
     if (n <= 0) return;
     const int head = tile / REPLAY_TILES;
+#if STRATA_GDN_JOURNAL_CUDA
+    if (saved.measure && journal::find(slot.journal[saved.local_layer + blockIdx.z], head)) return;
+#endif
     const int k = ((tile % REPLAY_TILES) * REPLAY_WARPS + threadIdx.x / 32) * REPLAY_KEYS;
     const int col = (threadIdx.x % 32) * 4;
     const int pitch = hv * S;
@@ -1443,7 +1462,7 @@ void gdn_indexed_step(const GdnIndex& idx, const float* h, int C,
     const dim3 grid(hv, S / GS_COLS, n);
     if (save.delta)
         gdn_step_split_kernel<true,true,true><<<grid, dim3(GS_COLS, RG), 0, (cudaStream_t)stream>>>(
-            nullptr, h, C, gate, beta, y, hk, hv, n, nullptr, 0, idx, save);
+            nullptr, h, C, gate, beta, y, hk, hv, n, nullptr, 0, idx, save, eps);
     else
         gdn_step_split_kernel<true,true><<<grid, dim3(GS_COLS, RG), 0, (cudaStream_t)stream>>>(
             nullptr, h, C, gate, beta, y, hk, hv, n, nullptr, 0, idx);
@@ -1461,6 +1480,9 @@ void gdn_indexed_commit_layers(const GdnIndex& idx, GdnReplay saved, int layers,
     gdn_indexed_commit_layers_kernel<<<grid, threads, 0, (cudaStream_t)stream>>>(
         idx, saved, state_stride, C, hk, hv, hist_blocks);
     check("gdn_indexed_commit_layers");
+#if STRATA_GDN_JOURNAL_CUDA
+    if (saved.measure) gdn_journal_commit(idx, saved, layers, state_stride, stream);
+#endif
 }
 
 void gdn_indexed_commit(const GdnIndex& idx, const float* qkv, const float* h,
@@ -2258,3 +2280,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 #endif
 
 }  // namespace strata::kernels
+
+#if STRATA_GDN_JOURNAL_CUDA
+#include "gdn_journal_commit.cuh"
+#endif

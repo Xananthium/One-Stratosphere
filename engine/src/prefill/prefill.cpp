@@ -4255,6 +4255,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const size_t mdep = (size_t) merge_depth_;
     auto mss = [mg, mdep](size_t i) -> core::SessionState& { return *mg->slices[i].seg->stage_ss[mdep]; };
     core::SessionState& ss = mg != nullptr ? mss(0) : *m.ss;
+    // Each merged slice can resume a different indexed slot's deferred recurrence.
+    ss.flush_gdn(g, m.cs);
+    for (size_t i = 1; i < mn; ++i) mss(i).flush_gdn(g, m.cs);
     const core::PleRun& plw = m.ss->ple;
     float* const ple_hist = mg != nullptr ? ss.ple_hist : ss.ple.hist;
     const auto t_start = Clock::now();
@@ -8363,6 +8366,7 @@ bool Prefill::lm_run(const int64_t* tokens, int64_t n, int64_t pos0, int64_t fir
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    ss.flush_gdn(g, m.cs);
     const int64_t S = m.lm.S, end = first + n;
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;

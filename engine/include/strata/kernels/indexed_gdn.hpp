@@ -1,8 +1,29 @@
 #pragma once
 #include "strata/kernels/window_limits.hpp"
 #include <cstdint>
+#include "strata/kernels/gdn_budget.hpp"
 
 namespace strata::kernels {
+
+// Raw accepted writes since a frozen dense checkpoint. Every head
+// gets a trial before the controller can return it to dense updates.
+// Entry energy is a bound on the squared Frobenius norm *after* the write.
+struct GdnMeasure {
+    float beta, norm_k2, norm_v2, rms;
+    int live, skipped, audit, overflow, avoided;
+};
+struct GdnEntry {
+    float key[128], value[128];
+    float beta, decay, energy, norm_v;
+};
+struct GdnLog {
+    int head;   // 1-based, 0 if fresh, -1 during dense cooldown
+    int count;
+    float initial;
+    int useful; // avoided at least one dense read in this cycle
+    GdnEntry entry[48];
+};
+struct GdnJournal { GdnLog log[48]; };
 
 // Like vLLM's fused_recurrent_gated_delta_rule: one sequence per grid
 // slice, with its state chosen by a device index. The state allocations
@@ -11,6 +32,7 @@ struct GdnSlot {
     float* state;
     const int32_t* accepted;
     float* ple = nullptr;
+    GdnJournal* journal = nullptr;
 };
 
 // vLLM's query_start_loc and expanded request mapping. Store the offsets
@@ -58,6 +80,12 @@ struct GdnReplay {
     // Both graphs must use the same setting. Requires exclusive slots and keep >= 1.
     bool commit_single_matrix = false;
 
+    // Optional indexed-only sidecar. Selected heads stage raw V in delta
+    // and beta in measure. Only commit may advance the journal.
+    GdnMeasure* measure = nullptr;
+    gdn_budget::View budget{};
+    int local_layer = 0;
+
     static constexpr uint64_t floats(uint64_t count, int channels, int hk, int hv) {
         return count * (channels + (hk + hv) * head_size + hv);
     }
@@ -70,9 +98,14 @@ struct GdnReplay {
     GdnReplay layer(int i, int channels, int hk, int hv) const {
         const uint64_t offset = uint64_t(i) * rows;
         return {qkv + offset * channels, key + offset * hk * head_size,
-                delta + offset * hv * head_size, decay + offset * hv, rows, commit_single_matrix};
+                delta + offset * hv * head_size, decay + offset * hv, rows, commit_single_matrix,
+                measure ? measure + offset * hv : nullptr, budget.offset(i), local_layer + i};
     }
 };
+
+void gdn_journal_clear(void* journal, int layers, void* stream);
+void gdn_journal_flush(float* state, void* journal, int layers, uint64_t state_stride, void* stream);
+void gdn_journal_commit(GdnIndex idx, GdnReplay saved, int layers, uint64_t state_stride, void* stream);
 
 void indexed_verdicts(const GdnIndex&, int32_t* dst, const int32_t* mapped, int stride, void* stream);
 void indexed_handoff(const GdnIndex&, const float* in, float* out, float* residual, float* pending,

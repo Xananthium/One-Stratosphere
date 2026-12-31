@@ -47,6 +47,25 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
     return false;
 }
 
+// Keep snapshots dense and the journal local to its slot. Use the copy stream, even for a
+// background park: a cancelled capture must leave no flush in flight when the slot is reused.
+// A queued clone already orders the caller's next use after this stream.
+enum class JournalOp { flush, clear };
+bool checkpoint_journal(const SessionState& ss, const ModelGeometry& g, JournalOp op,
+                        std::string& error, bool queued = false) {
+    if (!ss.gdn_journal) return true;
+    cudaStream_t stream = nullptr;
+    auto status = conversation_detail::private_stream(stream);
+    if (status == cudaSuccess) {
+        if (op == JournalOp::flush) ss.flush_gdn(g, stream);
+        else ss.clear_gdn_journal(stream);
+        if (!queued) status = cudaStreamSynchronize(stream);
+    }
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot GDN journal: ") + cudaGetErrorString(status);
+    return false;
+}
+
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
@@ -320,6 +339,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!checkpoint_journal(ss, g, JournalOp::flush, error)) return false;
     const size_t layers = owned_qsa(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
@@ -443,6 +463,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     // or straight); never through STRATA_CKPT_ASYNC's stage or STRATA_CKPT_GATHER's buffers, which the serve thread uses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!checkpoint_journal(ss, g, JournalOp::flush, error)) return false;
     const size_t layers = owned_qsa(ss);
     c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
@@ -497,6 +518,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         conversation_checkpoint_join(c.gdn.data());
         if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
     }
+    if (!checkpoint_journal(ss, g, JournalOp::clear, error)) return false;
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
@@ -527,7 +549,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
-    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
+    if (!checkpoint_journal(from, g, JournalOp::flush, error, queued) ||
+        !acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
+        !checkpoint_journal(to, g, JournalOp::clear, error, queued) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);

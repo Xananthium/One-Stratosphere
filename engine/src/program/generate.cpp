@@ -99,6 +99,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/indexed_gdn.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -8379,6 +8380,52 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: WARNING: the %d pipelined groups run without slot MTP\n", o.batch_groups);
             batch_mtp = false;
         }
+    }
+    // Like the slot drafters, take persistent recurrence storage before
+    // expert-cache auto sizing. Each card pays only for its own GDN layers.
+    // Prompt scratch borrowed from the expert cache is not persistent.
+    std::vector<std::shared_ptr<void>> gdn_storage;
+    if (strata::kernels::gdn_budget::enabled()) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040 && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (!piped_mtp || bslot_ss.size() < 2 || !o.serve || g.ssm_v_heads != 48 ||
+            g.ssm_k_heads != 16 || g.ssm_state_size != 128) {
+            std::fprintf(stderr, "STRATA_GDN_EXPIRY requires multi-stage piped MTP serving with 16/48 GDN heads of width 128\n");
+            return 1;
+        }
+        strata::kernels::gdn_budget::View limits;
+        if (!strata::kernels::gdn_budget::settings(limits,err)) {
+            std::fprintf(stderr,"strata generate: %s\n",err.c_str());
+            return 1;
+        }
+        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+            auto& slots = bslot_ss[k];
+            if (slots.empty() || !slots.front()->gdn_alloc) continue;
+            const int dev = k ? stages[k-1]->dev : 0;
+            const strata::core::OnDevice on_k(dev);
+            const size_t layers = slots.front()->gdn_alloc;
+            const size_t bytes = slots.size() * layers * sizeof(strata::kernels::GdnJournal);
+            void* storage = nullptr;
+            if (cudaMalloc(&storage, bytes) != cudaSuccess) {
+                std::fprintf(stderr,"strata generate: GDN journals need %.1f MiB on CUDA%d\n",
+                             double(bytes)/1048576.,dev);
+                return 1;
+            }
+            gdn_storage.emplace_back(storage,[dev](void* p) {
+                const strata::core::OnDevice on(dev);
+                cudaFree(p);
+            });
+            auto* journals = static_cast<strata::kernels::GdnJournal*>(storage);
+            for (size_t b = 0; b < slots.size(); ++b) slots[b]->gdn_journal = journals + b * layers;
+            strata::kernels::gdn_journal_clear(storage, int(slots.size()*layers), nullptr);
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                std::fprintf(stderr,"strata generate: GDN journal initialization failed on CUDA%d\n",dev);
+                return 1;
+            }
+        }
+#else
+        std::fprintf(stderr,"STRATA_GDN_EXPIRY requires CUDA 12.4 or later\n");
+        return 1;
+#endif
     }
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
@@ -27557,6 +27604,14 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                // Even an overlapped snapshot must see a dense matrix from the first
+                // window. All commits and rollbacks in this pipeline use dense state.
+                for (int st = 0; st < pl_nf; ++st) {
+                    const auto& sst = st == 0 ? ss : stages[(size_t) st - 1]->ss;
+                    if (!sst.gdn_journal) continue;
+                    const strata::core::OnDevice on(pl_snaps[(size_t) st].dev);
+                    sst.flush_gdn(g, pl_stream[(size_t) st]);
+                }
                 if (!solo_pl_cap0.empty()) {
                     std::string caps;
                     for (int st = 0; st < n_stages; ++st) {
@@ -27922,6 +27977,7 @@ int main(int argc, char** argv) {
                                 if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
                                                     cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess)
                                     return die("restoring the GDN snapshot failed");
+                                (st == 0 ? ss : stages[(size_t) st - 1]->ss).clear_gdn_journal(pl_stream[(size_t) st]);
                             }
                             if (st == 0) {
                                 ss.ple_prev[0] = undo_ple[0];
@@ -29196,6 +29252,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR synchronizing state fingerprint\n");
                     return 1;
                 }
+                ss.flush_gdn(g, nullptr);
                 const int64_t L = (int64_t) live.size();
                 const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
                 bool hash_ok = true;
