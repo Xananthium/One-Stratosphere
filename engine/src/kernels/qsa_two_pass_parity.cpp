@@ -6,6 +6,7 @@
 // larger cases, the time of each scorer (one synthetic run, not a benchmark).  Needs CUDA sm_80+ (77 = skipped
 // otherwise, and on HIP).  The paged cases compare fragmented slot storage against the same keys in logical order.
 // With STRATA_SELECT_GEOMETRY=1, clustered pages must actually skip work and ties must survive the page test.
+// --learned exercises approximate selection separately. Only the rotating audit tile must match the reference.
 #include "strata/core/slot_blocks.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -34,11 +35,47 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kTied, kCluster, kVeto, kEqual, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kTied, kCluster, kVeto, kEqual, kCollision, kLearned, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys", "three repeated keys", "clustered pages", "one query veto", "all equal"};
+                                 "duplicate keys", "three repeated keys", "clustered pages", "one query veto", "all equal",
+                                 "bucket collision", "learned pages"};
 
 struct Case { int64_t ctx, queries; Kind kind; bool time; bool paged = false; };
+
+constexpr int kAuditRows = 16;
+bool check_learned(int batch, bool shifted, int64_t first, int64_t nq, int64_t cap, const std::vector<int32_t>& steps,
+                   const int32_t* ref_ids, const int32_t* two_ids) {
+    std::vector<int32_t> ref(kAuditRows * cap), ids(nq * cap);
+    ck(cudaMemcpy(ref.data(), ref_ids, ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(ids.data(), two_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    for (int64_t i = 0; i < nq; ++i) {
+        const int32_t* row = ids.data() + i * cap;
+        const int32_t* st = steps.data() + i * k::kStepCount;
+        const int width = st[k::kStepWidth];
+        for (int j = 0; j < width; ++j) {
+            if (row[j] < 0 || row[j] >= st[k::kStepNKv] || (j && row[j] <= row[j - 1])) {
+                std::fprintf(stderr, "FAIL: learned batch %d row %lld invalid ID at %d\n", batch, (long long) i, j);
+                return false;
+            }
+        }
+        if (i >= first && i < first + kAuditRows && !std::equal(row, row + width, ref.data() + (i - first) * cap)) {
+            std::fprintf(stderr, "FAIL: learned batch %d audit row %lld differs from 3xTF32\n", batch, (long long) i);
+            return false;
+        }
+    }
+    unsigned long long st[tp::kStatCount];
+    if (!k::qsa_two_pass_stats(st, true, nullptr)) { std::fprintf(stderr, "FAIL: learned counters\n"); return false; }
+    const bool ok = st[tp::kLearnCalls] == 1 && st[tp::kLearnCells] == (unsigned long long) ref.size() &&
+                    st[tp::kLearnMissed] <= st[tp::kLearnCells] && (!shifted || (st[tp::kLearnCorrected] > 0 && !st[tp::kLearnMissed])) &&
+                    (batch == 0 || batch == 8 || (st[tp::kLearnSkipped] > 0 && st[tp::kLearnAudited] > 0)) &&
+                    st[tp::kGeoReject] == 0 && st[tp::kStFullTiles] == 0 && st[tp::kFinalQueries] == (unsigned long long) nq;
+    std::printf("%s learned batch %d audit tile %lld: calls %llu, skipped %llu, audited %llu, missed %llu of %llu cells, "
+                "recovered %llu, geometric rejects %llu, full tiles %llu, compact rows %llu\n",
+                ok ? "ok  " : "FAIL", batch, (long long) first / kAuditRows, st[tp::kLearnCalls], st[tp::kLearnSkipped],
+                st[tp::kLearnAudited], st[tp::kLearnMissed], st[tp::kLearnCells], st[tp::kLearnCorrected], st[tp::kGeoReject],
+                st[tp::kStFullTiles], st[tp::kFinalQueries]);
+    return ok;
+}
 
 // stride: the score row's stride in blocks; 0 = the case's own (ctx / 4 + 2), else the engine's (--max-context 262144:
 // 65,538, so qsa_block_topk takes the engine's dispatch on this card)
@@ -52,6 +89,7 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
     std::vector<float> pooled((size_t) (max_blocks * D)), dead((size_t) D), q((size_t) (nq * H * D));
     const bool clustered = c.kind == kCluster || c.kind == kVeto;
+    const bool learned = c.kind == kLearned;
     std::vector<float> axis((size_t) D);
     if (clustered) for (auto& v : axis) v = nd(rng);
     auto unit = [&](float* v, int n, float norm) {
@@ -78,6 +116,19 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
             for (int i = 0; i < D; ++i) kb[i] = gain * axis[i] + 0.001f * nd(rng);
         } else if (c.kind == kEqual) {
             std::fill_n(kb, D, 1.f);
+        } else if (c.kind == kCollision) {
+            // Width 2051 needs 17 pages. Page 33 collides with page 1 or 0 in both old bucket layouts.
+            const int64_t page = b / tp::kGeometryPageBlocks;
+            if (page < 16 || page == 33) kb[0] = 1.f;  // all other components and pages are zero
+        } else if (learned) {
+            // Two dispersed sets of 64 pages. The second has weak anchors even after the query shifts.
+            // Large orthogonal variation makes every geometric lower bound zero.
+            const int64_t page = b / tp::kGeometryPageBlocks;
+            const float gain = 3.f + (float) (rng() % 2048) / 1024.f;
+            if (page % 8 == 0) kb[0] = gain;
+            if (page % 8 == 4 && b % tp::kGeometryPageBlocks) kb[1] = gain;
+            kb[2] = b % 2 ? 16.f : -16.f;
+            for (int j = 3; j < D; ++j) kb[j] = nd(rng);
         } else if (c.kind == kNear && b > 0 && coin(rng) < 5) {   // half the keys a hair from the one before
             for (int i = 0; i < D; ++i) kb[i] = kb[i - D] * (1.0f + 1e-6f * nd(rng));
         } else if (c.kind == kTied && b >= 3) {   // more ties at the cut-off than fit in the re-score lists
@@ -93,7 +144,7 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
             }
         }
     }
-    for (auto& v : dead) v = c.kind == kEqual ? 1.f : nd(rng);
+    if (c.kind != kCollision) for (auto& v : dead) v = c.kind == kEqual ? 1.f : nd(rng);
     for (int64_t i = 0; i < nq; ++i)
         for (int64_t h = 0; h < H; ++h) {
             float* qh = q.data() + (i * H + h) * D;
@@ -112,6 +163,10 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
                 for (int j = 0; j < D; ++j) qh[j] = scale * axis[j] + 0.01f * nd(rng);
             } else if (c.kind == kEqual) {
                 std::fill_n(qh, D, 1.f);
+            } else if (c.kind == kCollision) {
+                qh[0] = 1.f;
+            } else if (learned) {
+                qh[0] = 1.f + (float) (rng() % 16) / 128.f;
             } else {
                 for (int j = 0; j < D; ++j) {
                     if (c.kind == kWide) qh[j] = coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
@@ -140,15 +195,7 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
     ck(cudaMalloc(&ref_ids, n_id * 4)); ck(cudaMalloc(&two_ids, n_id * 4)); ck(cudaMalloc(&scratch, sbytes));
     ck(cudaMemcpy(dp, pooled.data(), pooled.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dd, dead.data(), dead.size() * 4, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dt, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice));
-    ck(cudaMemset(ref, 0x7f, n_sc * 4)); ck(cudaMemset(two, 0x3e, n_sc * 4));
-    ck(cudaMemset(ref_ids, 0xff, n_id * 4)); ck(cudaMemset(two_ids, 0xee, n_id * 4));
-    if (!k::qsa_block_scores_tc(dp, dd, dq, dt, nq, max_blocks, s, ref, nullptr, active)) {
-        std::puts("SKIP: no tensor-core scorer on this card");
-        std::exit(77);
-    }
-    k::qsa_block_topk(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr, active);
 
     // Leave the 3xTF32 reference contiguous.  For two-pass, put successive slot blocks in descending odd
     // physical slots with gaps.  A scorer ignoring the page table would read different keys.
@@ -170,21 +217,65 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
         ck(cudaMemcpy(pages, table.data(), table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     }
     const k::QsaKeys keys{c.paged ? scattered : dp, pages};
+    auto finish = [&](bool ok) {
+        if (c.paged) { ck(cudaFree(scattered)); ck(cudaFree(pages)); }
+        ck(cudaFree(dp)); ck(cudaFree(dd)); ck(cudaFree(dq)); ck(cudaFree(dt)); ck(cudaFree(ref)); ck(cudaFree(two));
+        ck(cudaFree(ref_ids)); ck(cudaFree(two_ids)); ck(cudaFree(scratch));
+        return ok;
+    };
     unsigned long long st0[tp::kStatCount];
     k::qsa_two_pass_stats(st0, true, nullptr);   // zero the counters
     // Exercise a conservative active bound on a short prefix in recycled scratch.
     const bool short_prefix = last_nbid < 1024 && max_blocks > 1024;
     if (short_prefix) ck(cudaMemset(scratch, 1, sbytes));
     const int64_t bound = short_prefix ? max_blocks : active;
-    if (!k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
-        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, bound, two_ids, cap)) {
-        std::fprintf(stderr, "FAIL: the two-pass scorer did not run (ctx %lld)\n", (long long) c.ctx);
-        return false;
+    const bool geometry = tp::requested_from(std::getenv("STRATA_SELECT_GEOMETRY"));
+    const bool reuse = geometry && c.kind == kCollision;
+    const int calls = learned ? (int) (nq / kAuditRows + 2) : reuse ? 3 : 1;
+    for (int batch = 0; batch < calls; ++batch) {
+        // Let the audit visit every tile and wrap before moving the winners to previously cold pages.
+        const bool shifted = learned && batch == calls - 1;
+        // Reprepare after one 2048-row slice. Shift only the expected audit tile so
+        // restarting the audit phase with the slice cannot pass this regression.
+        const bool prepare = batch == 0 || (learned && batch == 8);
+        const int64_t first = learned ? batch % (nq / kAuditRows) * kAuditRows : 0;
+        if (shifted) for (int64_t h = first * H; h < (first + kAuditRows) * H; ++h) q[h * D + 1] = 2.f;
+        // A first batch of zero vectors cannot reject any page. Reuse its prepared keys and
+        // scratch for two batches with nonzero queries, both of which must still screen.
+        const bool zero = reuse && batch == 0;
+        if (zero) ck(cudaMemset(dq, 0, q.size() * 4));
+        else ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemset(ref, 0x7f, n_sc * 4)); ck(cudaMemset(two, 0x3e, n_sc * 4));
+        ck(cudaMemset(ref_ids, 0xff, n_id * 4)); ck(cudaMemset(two_ids, 0xee, n_id * 4));
+        const int64_t rows = learned ? kAuditRows : nq;
+        const int32_t* ref_steps = dt + first * k::kStepCount;
+        if (!k::qsa_block_scores_tc(dp, dd, dq + first * H * D, ref_steps, rows, max_blocks, s, ref, nullptr, active)) {
+            std::puts("SKIP: no tensor-core scorer on this card");
+            std::exit(77);
+        }
+        k::qsa_block_topk(ref, ref_steps, rows, max_blocks, cap, s, ref_ids, nullptr, active);
+        if ((prepare && !k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr)) ||
+            !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, bound, two_ids, cap)) {
+            std::fprintf(stderr, "FAIL: the two-pass scorer did not run (ctx %lld)\n", (long long) c.ctx);
+            return finish(false);
+        }
+        if (learned) {
+            if (!check_learned(batch, shifted, first, nq, cap, steps, ref_ids, two_ids)) return finish(false);
+            continue;
+        }
+        k::qsa_two_pass_check(two, two_ids, ref, ref_ids, dt, nq, nq_cap, max_blocks, cap, scratch, nullptr);
+        if (zero && (!k::qsa_two_pass_stats(st0, true, nullptr) || st0[tp::kGeoCalls] != 1 ||
+                     st0[tp::kGeoEligible] != 64ull * nq || st0[tp::kGeoReject] || st0[tp::kGeoPages] ||
+                     st0[tp::kChkQueries] != (unsigned long long) nq || st0[tp::kChkIdQueries] ||
+                     st0[tp::kChkRescoredDiff] || st0[tp::kChkKeptOut] || st0[tp::kChkGeo])) {
+            std::fprintf(stderr, "FAIL: first batch of zero vectors must match the reference and skip no pages\n");
+            return finish(false);
+        }
     }
-    k::qsa_two_pass_check(two, two_ids, ref, ref_ids, dt, nq, nq_cap, max_blocks, cap, scratch, nullptr);
+    if (learned) return finish(true);
     ck(cudaDeviceSynchronize());
     unsigned long long st[tp::kStatCount];
-    if (!k::qsa_two_pass_stats(st, true, nullptr)) { std::fprintf(stderr, "FAIL: counters\n"); return false; }
+    if (!k::qsa_two_pass_stats(st, true, nullptr)) { std::fprintf(stderr, "FAIL: counters\n"); return finish(false); }
     // the ids on the host too, every entry qsa_block_topk wrote
     std::vector<int32_t> a(n_id), b(n_id);
     ck(cudaMemcpy(a.data(), ref_ids, n_id * 4, cudaMemcpyDeviceToHost));
@@ -196,7 +287,6 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
         compared += w;
         if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap)) ++bad_q;
     }
-    const bool geometry = tp::requested_from(std::getenv("STRATA_SELECT_GEOMETRY"));
     const bool compact = tp::requested_from(std::getenv("STRATA_SELECT_COMPACT")) && !std::getenv("STRATA_TOPK_OLD");
     bool geo_ok = st[tp::kChkGeoBad] == 0 && st[tp::kGeoReject] <= st[tp::kGeoEligible];
     if (short_prefix) geo_ok = geo_ok && st[tp::kGeoCalls] == 0;
@@ -209,9 +299,19 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
         geo_ok = geo_ok && st[tp::kGeoPages] > 0 && st[tp::kGeoReject] > 0 && st[tp::kChkGeo] > 0 && st[tp::kStFullTiles] == 0;
     if (geometry && c.kind == kVeto)
         geo_ok = geo_ok && st[tp::kGeoReject] > st[tp::kChkGeo] / 31;
+    const unsigned long long measured_calls = reuse ? calls - 1 : calls;  // first batch counted separately
+    if (reuse) {
+        // One 16-query tile per batch. The scorer preserves one anchor in each skipped page.
+        const auto skipped = measured_calls * (64 - 17);
+        geo_ok = geo_ok && st[tp::kGeoCalls] == measured_calls && st[tp::kGeoEligible] == measured_calls * nq * 64 &&
+                 st[tp::kGeoReject] == skipped * nq && st[tp::kGeoPages] == skipped &&
+                 st[tp::kChkGeo] == skipped * nq * (tp::kGeometryPageBlocks - 1) && !st[tp::kStFullTiles];
+        std::printf("     after zero skips: screened %llu of %llu calls, %llu eligible query-page pairs, %llu rejected\n",
+                    st[tp::kGeoCalls], measured_calls, st[tp::kGeoEligible], st[tp::kGeoReject]);
+    }
     const bool ok = geo_ok && bad_q == 0 && st[tp::kChkIdQueries] == 0 &&
                     st[tp::kChkRescoredDiff] == 0 && st[tp::kChkKeptOut] == 0 &&
-                    st[tp::kChkQueries] == (unsigned long long) nq;
+                    st[tp::kChkQueries] == measured_calls * nq;
     float ratio;
     const uint32_t rb = (uint32_t) st[tp::kChkRatioMax];
     std::memcpy(&ratio, &rb, 4);
@@ -283,17 +383,15 @@ bool run(const Case& c, int64_t stride, bool benchmark = false) {
         k::qsa_two_pass_stats(st, true, nullptr);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     }
-    if (c.paged) { ck(cudaFree(scattered)); ck(cudaFree(pages)); }
-    ck(cudaFree(dp)); ck(cudaFree(dd)); ck(cudaFree(dq)); ck(cudaFree(dt)); ck(cudaFree(ref)); ck(cudaFree(two));
-    ck(cudaFree(ref_ids)); ck(cudaFree(two_ids)); ck(cudaFree(scratch));
-    return ok;
+    return finish(ok);
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool benchmark = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
-    if (argc != 1 && !benchmark) {
-        std::fprintf(stderr, "usage: qsa_two_pass_parity [--bench]\n");
+    const bool learned = argc == 2 && std::strcmp(argv[1], "--learned") == 0;
+    if (argc != 1 && !benchmark && !learned) {
+        std::fprintf(stderr, "usage: qsa_two_pass_parity [--bench|--learned]\n");
         return 2;
     }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
@@ -315,6 +413,11 @@ int main(int argc, char** argv) {
         std::puts("FAIL: STRATA_SELECT_TWO_PASS is set to something other than 1");
         return 1;
     }
+    if (learned) {
+        if (!run({65536, 256, kLearned, false, true}, 65538)) return 1;
+        std::puts("PASS: learned selection IDs valid, rotating audit tiles identical to 3xTF32, shift detected");
+        return 0;
+    }
     if (benchmark) {
         for (int ctx : {32768, 65536, 98304, 131072, 196608, 262144})
             for (int rows : {16, 64, 256})
@@ -331,6 +434,7 @@ int main(int argc, char** argv) {
         // Cross a 128-cell slot boundary and end with a partial block and a partial query tile.
         {20615, 37, kIndexer, false, true}, {16519, 37, kTied, false, true},
         {98304, 256, kCluster, false}, {131083, 37, kVeto, false, true}, {131083, 37, kEqual, false, true},
+        {8192 + 16, 16, kCollision, false},
     };
     bool all = true;
     for (const int64_t stride : {(int64_t) 0, (int64_t) 65538})

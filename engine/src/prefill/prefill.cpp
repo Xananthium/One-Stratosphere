@@ -4239,14 +4239,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     bool used_two_pass = false;
     // Norms are shared by the eligible batches of one layer and one slice. They use m.attn until
     // selection finishes, before attention writes it. Never count another slot's rows toward the minimum.
-    auto prepare_two_pass = [&](const core::QsaState& st, int64_t start, int64_t rows) -> int64_t {
+    auto prepare_two_pass = [&](const core::QsaState& st, int64_t start, int64_t rows, int layer) -> int64_t {
         if (!tp_on || old_sel) return 0;
         auto active = [&](int64_t row) -> int64_t {
             return (int64_t) m.steps_host[(start + row) * strata::kernels::kStepCount + strata::kernels::kStepNBid] + 1;
         };
         const int64_t end = strata::kernels::two_pass::eligible_rows(rows, m.sel_batch, tp_batches, tp_min, active);
         if (!end || !strata::kernels::qsa_two_pass_keys(st.index_keys(), active(end - 1) - 1, m.sel_batch,
-                                                         m.max_blocks, m.attn, tp_bytes, m.cs)) return 0;
+                                                         m.max_blocks, m.attn, tp_bytes, m.cs, layer)) return 0;
         return end;
     };
 #endif
@@ -5354,7 +5354,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         int64_t r0, rn, q0;
                         slice_rows(i, r0, rn, q0);
 #if !defined(STRATA_GPU_METAL)
-                        const int64_t tp_rows = prepare_two_pass(st, r0, rn);
+                        const int64_t tp_rows = prepare_two_pass(st, r0, rn, (int) qsa_index);
 #endif
                         for (int64_t t0 = r0; t0 < r0 + rn; t0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, r0 + rn - t0);
@@ -5549,7 +5549,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     pt.mark(kPfQsaSel, cs);
 #if !defined(STRATA_GPU_METAL)
-                    const int64_t tp_rows = prepare_two_pass(st, 0, T);
+                    const int64_t tp_rows = prepare_two_pass(st, 0, T, (int) qsa_index);
 #endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
@@ -7902,6 +7902,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              "%llu of %llu query pages excluded before voting, %llu skipped scores checked, %llu invalid\n",
                              c[tp::kGeoCalls], c[tp::kGeoPages], c[tp::kGeoReject], c[tp::kGeoEligible],
                              c[tp::kChkGeo], c[tp::kChkGeoBad]);
+            if (c[tp::kGeoRows])
+                std::fprintf(stderr, "strata prefill: QSA bounds: %llu rows, %llu zero cutoffs, %llu invalid page bounds\n",
+                             c[tp::kGeoRows], c[tp::kGeoZero], c[tp::kGeoInvalid]);
+            if (c[tp::kLearnCalls])
+                std::fprintf(stderr, "strata prefill: QSA learned: %llu batches, %llu page tiles skipped, %llu restored, "
+                             "%llu proposed skips audited, %llu of %llu sampled cells missed, %llu pages promoted, "
+                             "%llu sampled cells recovered\n", c[tp::kLearnCalls],
+                             c[tp::kLearnSkipped], c[tp::kLearnRestored], c[tp::kLearnAudited], c[tp::kLearnMissed], c[tp::kLearnCells],
+                             c[tp::kLearnRescued], c[tp::kLearnCorrected]);
             if (c[tp::kChkQueries] > 0) {
                 const uint32_t rb = (uint32_t) c[tp::kChkRatioMax];
                 float ratio = 0.0f;

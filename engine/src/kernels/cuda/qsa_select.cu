@@ -14,6 +14,10 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#if !defined(__HIPCC__)
+#include "strata/kernels/qsa_learned_profile.hpp"
+#include <mutex>
+#endif
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -3548,13 +3552,16 @@ __global__ void __launch_bounds__(256) tp_keys_kernel(QsaKeys pooled, int64_t n_
     }
 }
 
+__device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* __restrict__ blk, int n, int width,
+                              bool unit, int64_t n_bid, int w_tail, int* hist, int* s_misc);
 #include "qsa_geometry.cuh"
+#include "qsa_learned.cuh"
 
 // Pass 1: S1 = sum over the heads of relu(tf32(q) . tf32(k)), one MMA per step (block_scores_tc_kernel makes three).
 // Warp h is head h and keeps its 16 steps of A fragments in registers; a CTA is one 16-query tile (blockIdx.x, so the
 // CTAs that run together read the same keys) and TP1_ITER tiles of 32 blocks.  Blocks < n_bid only, as today; the
 // tail block is block_scores_tail_kernel's.  Also clears the tile flags the band kernel sets.
-enum class ScoreMode { Plain, Anchors, Screened };
+enum class ScoreMode { Plain, Anchors, Audit, Screened };
 template<ScoreMode mode>
 __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
                                                         const float* __restrict__ q_idx,
@@ -3562,14 +3569,17 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
                                                         int64_t max_blocks, int64_t reach, float* __restrict__ out,
                                                         int* __restrict__ tiles, Geo geo) {
     constexpr bool anchors = mode == ScoreMode::Anchors;
-    const bool screen = mode != ScoreMode::Plain && geo.state->active;
-    if (anchors && !screen) return;
+    const bool screen = mode != ScoreMode::Plain && geo.state->prepared;
+    constexpr bool audit = mode == ScoreMode::Audit;
+    if ((anchors || audit) && !screen) return;
+    if (mode == ScoreMode::Screened && screen && geo.learned && blockIdx.x == geo.state->audit) return;
     __shared__ __align__(16) uint32_t sK[TC_NB * TC_KS];
     __shared__ float red[IDX_HEADS][TC_QT][TC_NB + 1];
     __shared__ int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
-    const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
-    if (!anchors && blockIdx.y == 0 && t == 0) tiles[blockIdx.x] = 0;
+    const unsigned tile = audit ? (unsigned) geo.state->audit : blockIdx.x;
+    const int64_t q0 = (int64_t) tile * TC_QT;
+    if (!anchors && blockIdx.y == 0 && t == 0) tiles[tile] = 0;
     if (t < TC_QT) {
         const int blocks = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
         s_nbid[t] = anchors ? blocks / TC_NB : blocks;
@@ -3593,18 +3603,27 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
     for (int it = 0; it < TP1_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TP1_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
-        // Finish using the preceding tile's shared storage before loading any keys. Every live
-        // query must certify the whole group. Preserve the anchor for both downstream samplers.
+        // Finish using the preceding tile's shared storage before loading any keys. Exact
+        // skips require unanimity. Learned skips use the page forecast after the current audit.
         if (mode == ScoreMode::Screened && screen) {
             const int group = (int) (b0 / TC_NB);
-            const bool veto = t < TC_QT && q0 + t < nq &&
-                (s_nbid[t] < b0 + TC_NB || !(geo.anchors[(q0 + t) * geo.pitch + group] >= 0.f));
+            const bool predicted = geo.learned && group < steps[kStepNBid] / TC_NB && geo.history[group].omit == 1;
+            const bool live = t < TC_QT && q0 + t < nq;
+            const bool complete = live && s_nbid[t] >= b0 + TC_NB;
+            const float sample = complete ? geo.anchors[(q0 + t) * geo.pitch + group] : -tp_inf();
+            // In learned mode the predicted omissions really bypass key loads and MMA.
+            // A missing/invalid bound or partial page still requires the normal computation.
+            const bool veto = live && (!complete || !(fabsf(sample) <= FLT_MAX) ||
+                                       (!predicted && (__float_as_uint(sample) >> 31)));
             if (!__syncthreads_or(veto)) {
-                if (!t) atomicAdd(&geo.state->skipped, 1);
+                if (!t) {
+                    if (predicted) atomicAdd(geo.skips + blockIdx.x, 1);
+                    else atomicAdd(&g_tp_stats[tp::kGeoPages], 1ull);
+                }
                 for (int e = t; e < TC_QT * TC_NB; e += 128) {
                     const int64_t qi = q0 + e / TC_NB;
                     const int c = e % TC_NB;
-                    if (qi < nq) out[qi * max_blocks + b0 + c] = c ? -1.f : geo.anchors[qi * geo.pitch + group];
+                    if (qi < nq) out[qi * max_blocks + b0 + c] = c ? -1.f : fabsf(geo.anchors[qi * geo.pitch + group]);
                 }
                 continue;
             }
@@ -3648,6 +3667,10 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(QsaKeys pooled,
 #pragma unroll
             for (int h2 = 0; h2 < IDX_HEADS; ++h2) score += red[h2][r][c];
             out[qi * max_blocks + b] = score;
+            // Feed a newly dominant key back before scoring the other tiles. This sampled
+            // S1 replaces the normal first pass for these rows, so no key is scored twice.
+            if (audit && c && b0 + TC_NB <= steps[kStepNBid] && score > __uint_as_float(geo.state->peak[r]))
+                atomicCAS(&geo.history[b0 / TC_NB].omit, 1, 2);
         }
     }
 }
@@ -3746,13 +3769,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (qi == 0 && t == 0) {
         atomicAdd(&g_tp_stats[tp::kStCalls], 1ull);
-        if (geometry && geometry->active) {
-            atomicAdd(&g_tp_stats[tp::kGeoCalls], 1ull);
-            atomicAdd(&g_tp_stats[tp::kGeoPages], (unsigned long long) geometry->skipped);
-            // Stop paying for screens on dispersed keys. The next layer or slice starts fresh.
-            geometry->active = 8LL * geometry->skipped >= ((gridDim.x + TC_QT - 1) / TC_QT) * (n_bid / TC_NB);
-            geometry->skipped = 0;
-        }
+        if (geometry && geometry->prepared) atomicAdd(&g_tp_stats[tp::kGeoCalls], 1ull);
     }
     if (n_kv <= width) {                              // every cell is selected: qsa_block_topk reads no score
         if (t == 0) { mode[qi] = 0; atomicAdd(&g_tp_stats[tp::kStIdentity], 1ull); }
@@ -4208,7 +4225,7 @@ int64_t qsa_two_pass_min_blocks() {
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks)).total; }
 
 bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
-                       uint64_t scratch_bytes, void* stream) {
+                       uint64_t scratch_bytes, void* stream, int layer) {
     if (!qsa_two_pass_on() || !tp_device_ok() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
     const two_pass::Layout L = two_pass::layout(nq_cap, max_blocks, geometry_on(max_blocks));
     if (scratch == nullptr || scratch_bytes < L.total || (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0) return false;
@@ -4220,9 +4237,10 @@ bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t
     if (n_blocks <= 0) return true;
     float2* kn = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + L.kn);
     tp_keys_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(pooled, n_blocks, kn);
+    if (L.state && learned_on()) init_learning((cudaStream_t) stream);
     if (L.state && n_blocks >= 32 * TC_NB)
         geo_groups<<<(unsigned) (n_blocks / TC_NB), 256, 0, (cudaStream_t) stream>>>(
-            pooled, kn, geo_buffers(scratch, L, max_blocks));
+            pooled, kn, geo_buffers(scratch, L, max_blocks), layer);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass keys: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -4252,7 +4270,7 @@ bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q
     if (!said.exchange(true))
         std::fprintf(stderr, "qsa select: two-pass scores on (STRATA_SELECT_TWO_PASS=1): calls whose last query has %lld+ "
                              "blocks use single-pass TF32 and again in 3xTF32 where the bound reaches the "
-                             "cut-off (the same cells as the 3xTF32 scorer)\n", (long long) qsa_two_pass_min_blocks());
+                             "cut-off; STRATA_SELECT_LEARNED=1 additionally enables approximate omissions\n", (long long) qsa_two_pass_min_blocks());
     const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
     const int64_t per = (int64_t) TC_NB * TP1_ITER;
     const dim3 grid(qtiles, (unsigned) ((reach + per - 1) / per));
@@ -4265,10 +4283,15 @@ bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q
     Geo geo{};
     if (L.state && reach > 32 * TC_NB && active_blocks > 0) {
         geo = geo_buffers(scratch, L, max_blocks);
+        geo.learned = selected && learned_on() && nq >= 2 * TC_QT && !qsa_two_pass_check_on();
+        if (geo.learned) learned_plan<<<1, 256, 0, st>>>(geo, steps, (int) nq, R);
         const int64_t groups = (reach - 1) / TC_NB;
         tp_score1_kernel<ScoreMode::Anchors><<<dim3(qtiles, (unsigned) ((groups + per - 1) / per)), 128, 0, st>>>(
             pooled, q_idx, steps, nq, geo.pitch, groups, geo.anchors, tiles, geo);
         geo_screen<<<(unsigned) nq, TPB_T, 0, st>>>(q_idx, steps, geo);
+        if (geo.learned)
+            tp_score1_kernel<ScoreMode::Audit><<<dim3(1, grid.y), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks,
+                                                                             reach, scores, tiles, geo);
         tp_score1_kernel<ScoreMode::Screened><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach,
                                                                    scores, tiles, geo);
     } else {
@@ -4291,6 +4314,8 @@ bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q
     } else if (selected) {
         qsa_block_topk(scores, steps, nq, max_blocks, cap, s, selected, stream, active_blocks);
     }
+    if (geo.learned)
+        learned_feedback<<<1, 256, 0, st>>>(geo, steps, selected, cap, tiles, (int) qtiles);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -4322,11 +4347,22 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     void* p = nullptr;
     if (cudaGetSymbolAddress(&p, g_tp_stats) != cudaSuccess) { cudaGetLastError(); return false; }
     const size_t bytes = sizeof(unsigned long long) * two_pass::kStatCount;
+    LearnedFile* file = learned_on() && reset ? learned_file() : nullptr;
+    std::unique_lock<std::mutex> lock;
+    if (file) {
+        lock = std::unique_lock<std::mutex>(file->lock);
+        if (!file->path.empty() &&
+            cudaMemcpyFromSymbolAsync(file->values.data(), g_learn, sizeof(g_learn), 0, cudaMemcpyDeviceToHost, st) != cudaSuccess)
+            return false;
+    }
     if (cudaMemcpyAsync(out, p, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         (reset && cudaMemsetAsync(p, 0, bytes, st) != cudaSuccess) || cudaStreamSynchronize(st) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
+    if (file && !file->path.empty() && out[two_pass::kLearnCalls] &&
+        !two_pass::write_profile(file->path, file->values.data(), LP_WORDS))
+        std::fprintf(stderr, "strata: could not save learned QSA profile\n");
     return true;
 }
 #else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
@@ -4337,7 +4373,7 @@ bool qsa_two_pass_on() {   // false; a set switch says once that it is not used 
 bool qsa_two_pass_check_on() { return false; }
 int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
-bool qsa_two_pass_keys(QsaKeys, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
+bool qsa_two_pass_keys(QsaKeys, int64_t, int64_t, int64_t, void*, uint64_t, void*, int) { return false; }
 bool qsa_block_scores_two_pass(QsaKeys, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
                                const QsaShapes&, float*, void*, uint64_t, void*, int64_t, int32_t*, int64_t) { return false; }
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,

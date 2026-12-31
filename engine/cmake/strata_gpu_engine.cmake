@@ -219,9 +219,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_compact_parity COMMAND qsa_two_pass_parity)
     set_tests_properties(qsa_compact_parity PROPERTIES SKIP_RETURN_CODE 77
                          ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_COMPACT=1;STRATA_SELECT_GEOMETRY=0")
+    add_test(NAME qsa_learned_parity COMMAND qsa_two_pass_parity --learned)
+    set_tests_properties(qsa_learned_parity PROPERTIES SKIP_RETURN_CODE 77
+                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_COMPACT=1;STRATA_SELECT_GEOMETRY=1;STRATA_SELECT_LEARNED=1;STRATA_SELECT_PROFILE=")
     add_test(NAME qsa_geometry_parity COMMAND qsa_two_pass_parity)
     set_tests_properties(qsa_geometry_parity PROPERTIES SKIP_RETURN_CODE 77
-                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_GEOMETRY=1;STRATA_SELECT_COMPACT=1")
+                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_GEOMETRY=1;STRATA_SELECT_COMPACT=1;STRATA_SELECT_LEARNED=0")
     set_tests_properties(qsa_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SELECT_TWO_PASS=1")
   endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long

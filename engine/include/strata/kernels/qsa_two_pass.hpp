@@ -119,7 +119,7 @@ constexpr bool geometry_supported(int64_t max_blocks) {
 /// (one layer, one chunk) and, per call of at most nq_cap queries, the coefficients, modes, residue counts, re-score
 /// lists and the 16-query tile flags. Geometry appends page bounds, per-query anchors and screen state.
 struct Layout {
-    uint64_t groups = 0, anchors = 0, state = 0;
+    uint64_t groups = 0, anchors = 0, state = 0, history = 0, skips = 0;
     uint64_t kn = 0, qc = 0, mode = 0, cnt = 0, ids = 0, tiles = 0, total = 0;
 };
 inline Layout layout(int64_t nq_cap, int64_t max_blocks, bool geometry = false) {
@@ -136,7 +136,9 @@ inline Layout layout(int64_t nq_cap, int64_t max_blocks, bool geometry = false) 
         const uint64_t pages = (uint64_t) max_blocks / kGeometryPageBlocks;
         l.groups = o;  o += up(pages * 16);
         l.anchors = o; o += up(pages * (uint64_t) nq_cap * 4);
-        l.state = o;   o += up(8);
+        l.state = o;   o += up((4 + 16) * sizeof(int32_t));
+        l.history = o; o += up(pages * 4 * sizeof(int32_t));
+        l.skips = o;   o += up((uint64_t) ((nq_cap + 15) / 16) * sizeof(int32_t));
     }
     l.total = o;
     return l;
@@ -171,6 +173,10 @@ enum Stat : int {
     kGeoReject,         ///< query-page pairs strictly below the certified floor, before the tile vote
     kFinalQueries,      ///< sparse queries with compact top-k
     kFinalBlocks,       ///< blocks read by compact top-k
+    kGeoRows, kGeoZero, kGeoInvalid,  ///< screens, zero cutoffs, unavailable page bounds
+    kLearnCalls, kLearnSkipped, kLearnAudited, kLearnMissed, kLearnCells,
+    kLearnRescued, kLearnCorrected,  ///< proposals promoted by the current audit and their recovered cells
+    kLearnRestored,  ///< learned skips later overwritten by full fallback
     kStatCount
 };
 

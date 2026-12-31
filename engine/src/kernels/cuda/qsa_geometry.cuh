@@ -1,11 +1,16 @@
 // Geometric screening of 32-key groups for two-pass QSA, included inside qsa_select.cu's CUDA namespace.
-// Scratch belongs to one layer and one slice. A trial that skips too little disables further trials for that slice.
-struct GeoState { int active, skipped; };
+// Per-page observations belong to one layer and one slice. No batch can turn off a later screen.
+struct GeoState { int prepared, batch, layer, audit; unsigned peak[TC_QT]; };
+struct GeoHistory { int samples, cells, bin, omit; };
+static_assert(sizeof(GeoState) == (4 + TC_QT) * sizeof(int) && sizeof(GeoHistory) == 16);
 struct Geo {
     float4* groups;   // max norm of high keys, max norm of low keys, radius about the first high key, spare
-    float* anchors;   // [query, group], then -1 if this query needs the group
+    float* anchors;   // [query, group], then sign bit set for inconclusive bounds
     GeoState* state;
+    GeoHistory* history;
+    int* skips;
     int pitch;
+    bool learned;
 };
 
 bool geometry_on(int64_t max_blocks) {
@@ -21,7 +26,8 @@ bool geometry_on(int64_t max_blocks) {
 Geo geo_buffers(void* scratch, const tp::Layout& layout, int64_t max_blocks) {
     auto* base = static_cast<uint8_t*>(scratch);
     return {reinterpret_cast<float4*>(base + layout.groups), reinterpret_cast<float*>(base + layout.anchors),
-            reinterpret_cast<GeoState*>(base + layout.state), (int) (max_blocks / TC_NB)};
+            reinterpret_cast<GeoState*>(base + layout.state), reinterpret_cast<GeoHistory*>(base + layout.history),
+            reinterpret_cast<int*>(base + layout.skips), (int) (max_blocks / TC_NB), false};
 }
 
 __device__ __forceinline__ bool geo_normal(float x) {
@@ -29,10 +35,11 @@ __device__ __forceinline__ bool geo_normal(float x) {
 }
 
 // Consecutive logical keys may be physically discontiguous. Read them through the same page table as the scorer.
-__global__ void __launch_bounds__(256) geo_groups(QsaKeys pooled, const float2* kn, Geo geo) {
+__global__ void __launch_bounds__(256) geo_groups(QsaKeys pooled, const float2* kn, Geo geo, int layer) {
     const int t = threadIdx.x, lane = t % 32, warp = t / 32;
     const int first = blockIdx.x * TC_NB;
-    if (!first && !t) *geo.state = {1, 0};
+    if (!first && !t) *geo.state = {1, 0, layer, 0, {}};
+    if (!t) geo.history[blockIdx.x] = {};
     __shared__ float radius[8];
     const float4 v = reinterpret_cast<const float4*>(pooled.row(first))[lane];
     const float origin[] = {v.x, v.y, v.z, v.w};
@@ -70,19 +77,20 @@ __global__ void __launch_bounds__(256) geo_groups(QsaKeys pooled, const float2* 
 // sum_h relu(q_h . k) = max_S (sum_{h in S} q_h) . k. Its Lipschitz constant is bounded by the
 // largest norm among the 16 subset sums. Each warp encloses one direction, including cancellation.
 __global__ void __launch_bounds__(TPB_T) geo_screen(const float* q, const int32_t* steps, Geo geo) {
-    if (!geo.state->active) return;
+    if (!geo.state->prepared) return;
     const int t = threadIdx.x, lane = t % 32, mask = t / 32;
     const int32_t* st = steps + blockIdx.x * kStepCount;
     const int n = st[kStepNBid] / TC_NB, width = st[kStepWidth];
     float* anchor = geo.anchors + blockIdx.x * geo.pitch;
-    if (n < 32 || width <= 0 || width > 32 * TC_NB * R || st[kStepNKv] <= width) {
-        for (int i = t; i < n; i += TPB_T) anchor[i] = -1.f;
+    const bool sampled = geo.learned && blockIdx.x / TC_QT == geo.state->audit;
+    if (sampled && !t) geo.state->peak[blockIdx.x % TC_QT] = 0;
+    if (width <= 0 || width > n * TC_NB * R || st[kStepNKv] <= width) {
+        for (int i = t; i < n; i += TPB_T) anchor[i] = -tp_inf();
         return;
     }
     __shared__ float2 norms[16];
-    __shared__ float witness[TPB_T];
-    __shared__ float floors[2];
-    __shared__ int rejected[TPB_T / 32];
+    __shared__ uint32_t witness[tp::kGeometryMaxPages];
+    __shared__ int hist[256], aux[2];
     float hi2 = 0, low2 = 0;
     bool valid = true;
 #pragma unroll
@@ -120,12 +128,15 @@ __global__ void __launch_bounds__(TPB_T) geo_screen(const float* q, const int32_
     // z*r + (gamma1 + gamma3)*a*H + (1+gamma3)*(a*L + c*H) from its S1 anchor.
     // 2^-12 and 1+2^-10 exceed those rounding coefficients under qsa_two_pass.hpp's MMA model.
     float upper[4];
-    float best = 0;
+    int invalid = 0;
+    float peak = 0.f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int i = t + k * TPB_T;
         upper[k] = tp_inf();
         if (i >= n) continue;
+        witness[i] = 0;
+        if (sampled) peak = fmaxf(peak, anchor[i]);
         const float4 g = geo.groups[i];
         const float A = __fmul_ru(a, g.x);
         const float B = __fmaf_ru(a, g.y, __fmul_ru(c, g.x));
@@ -134,52 +145,44 @@ __global__ void __launch_bounds__(TPB_T) geo_screen(const float* q, const int32_
         const float margin = __fmaf_ru(z, g.z, round);
         if (!(margin <= tp::kMaxEps)) continue;
         upper[k] = __fadd_ru(anchor[i], margin);
-        best = fmaxf(best, __fsub_rd(anchor[i], margin));
+        witness[i] = __float_as_uint(fmaxf(0.f, __fsub_rd(anchor[i], margin)));
     }
-    // Each bucket supplies one distinct page of TC_NB * R cells. Sort the 32 lower bounds
-    // descending and take the first rank that covers width. A second warp rotates the buckets
-    // between rows to split periodic collisions. Each floor stands alone, so their max is safe.
-    witness[t] = best;
-    __syncthreads();
-    if (mask < 2) {
-        best = witness[lane];
+    if (sampled) {
+        // The anchor maximum is observed on the current batch. It is a prediction
+        // feature only and never enters the certified bound.
 #pragma unroll
-        for (int w = 1; w < TPB_T / 32; ++w)
-            best = fmaxf(best, witness[32 * w + ((lane + mask * w) & 31)]);
-#pragma unroll
-        for (int span = 2; span <= 32; span *= 2) {
-#pragma unroll
-            for (int d = span / 2; d; d /= 2) {
-                const float peer = __shfl_xor_sync(0xffffffffu, best, d);
-                const bool keep_max = ((lane & span) == 0) == ((lane & d) == 0);
-                best = keep_max ? fmaxf(best, peer) : fminf(best, peer);
-            }
-        }
-        if (lane == (width - 1) / (TC_NB * R)) floors[mask] = best;
+        for (int d = 16; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+        if (!lane) atomicMax(&geo.state->peak[blockIdx.x % TC_QT], __float_as_uint(peak));
     }
+    // One lower bound for every complete page. Keep duplicates: 17 distinct pages at
+    // the same score still cover 2,176 cells. Radix selection loses no witnesses to collisions.
     __syncthreads();
-    const float cutoff = fmaxf(floors[0], floors[1]);
+    const int needed = (width + TC_NB * R - 1) / (TC_NB * R);
+    const float cutoff = __uint_as_float(tp_select(witness, nullptr, n, needed, true, 0, 0, hist, aux));
     int count = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int i = t + k * TPB_T;
-        const bool reject = i < n && upper[k] < cutoff;
-        if (i < n && !reject) anchor[i] = -1.f;
-        count += reject;
+        if (i >= n) continue;
+        if (!(upper[k] <= FLT_MAX)) { anchor[i] = -tp_inf(); ++invalid; }
+        else if (upper[k] < cutoff) ++count;
+        else anchor[i] = copysignf(anchor[i], -1.f);  // also marks zero; keep its magnitude for the stride sample
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    count = __reduce_add_sync(0xffffffffu, count);
-#else
+    // Sum invalid bounds and exclusions separately in one packed reduction (at most 2,048 of each).
+    unsigned v = (unsigned) count | ((unsigned) invalid << 16);
+    __shared__ unsigned sums[TPB_T / 32];
 #pragma unroll
-    for (int d = 16; d; d /= 2) count += __shfl_xor_sync(0xffffffffu, count, d);
-#endif
-    if (!lane) rejected[mask] = count;
+    for (int d = 16; d; d /= 2) v += __shfl_xor_sync(0xffffffffu, v, d);
+    if (!lane) sums[mask] = v;
     __syncthreads();
     if (!t) {
-        int total = 0;
+        unsigned total = 0;
 #pragma unroll
-        for (int w = 0; w < TPB_T / 32; ++w) total += rejected[w];
+        for (int w = 0; w < TPB_T / 32; ++w) total += sums[w];
+        atomicAdd(&g_tp_stats[tp::kGeoRows], 1ull);
+        if (cutoff == 0) atomicAdd(&g_tp_stats[tp::kGeoZero], 1ull);
+        if (total >> 16) atomicAdd(&g_tp_stats[tp::kGeoInvalid], (unsigned long long) (total >> 16));
         atomicAdd(&g_tp_stats[tp::kGeoEligible], (unsigned long long) n);
-        if (total) atomicAdd(&g_tp_stats[tp::kGeoReject], (unsigned long long) total);
+        if (total & 65535) atomicAdd(&g_tp_stats[tp::kGeoReject], (unsigned long long) (total & 65535));
     }
 }

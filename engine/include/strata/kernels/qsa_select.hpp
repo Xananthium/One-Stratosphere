@@ -109,7 +109,7 @@ int64_t qsa_two_pass_min_blocks();  ///< STRATA_SELECT_TWO_PASS_MIN (blocks), re
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
 bool qsa_two_pass_keys(QsaKeys pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
-                       uint64_t scratch_bytes, void* stream);
+                       uint64_t scratch_bytes, void* stream, int layer = 0);
 /// If selected is supplied, success also fills its rows (stride cap) in ascending cell order.
 bool qsa_block_scores_two_pass(QsaKeys pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,

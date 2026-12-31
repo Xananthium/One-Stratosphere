@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tests=(acceptance_estimator_test adaptive_verification_test batch_read_test prefill_step_test rolling_checkpoints_test slot_kv_plan_test
        loan_rules_test routed_stream_test conversation_split_failure_test
-       qsa_two_pass_test qsa_two_pass_status_test)
+       qsa_two_pass_test qsa_two_pass_status_test qsa_learned_profile_test)
 cmake -S engine -B build-check -G Ninja -DSTRATA_ENABLE_CUDA=OFF \
   -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON
 cmake --build build-check -j 4 --target "${tests[@]}"

@@ -437,7 +437,7 @@ void test_geometry_layout() {
         for (int nq : {1, 16, 17, 256, 1025, 4096}) {
             const auto plain = tp::layout(nq, blocks);
             const auto geo = tp::layout(nq, blocks, true);
-            CHECK(!plain.groups && !plain.anchors && !plain.state, "default layout reserved geometry scratch");
+            CHECK(!plain.groups && !plain.anchors && !plain.state && !plain.history && !plain.skips, "default layout reserved geometry scratch");
             CHECK(geo.kn == plain.kn && geo.qc == plain.qc && geo.mode == plain.mode && geo.cnt == plain.cnt &&
                   geo.ids == plain.ids && geo.tiles == plain.tiles && geo.groups == plain.total,
                   "geometry changed two-pass offsets for %d queries, %d blocks", nq, blocks);
@@ -448,7 +448,9 @@ void test_geometry_layout() {
             check_span(plain.tiles, (nq + 15) / 16 * sizeof(int32_t), plain.total, "tile flag");
             check_span(geo.groups, pages * 4 * sizeof(float), geo.anchors, "group");
             check_span(geo.anchors, pages * nq * sizeof(float), geo.state, "anchor");
-            check_span(geo.state, 2 * sizeof(int32_t), geo.total, "screen state");
+            check_span(geo.state, (4 + 16) * sizeof(int32_t), geo.history, "screen state");
+            check_span(geo.history, pages * 4 * sizeof(int32_t), geo.skips, "page history");
+            check_span(geo.skips, (nq + 15) / 16 * sizeof(int32_t), geo.total, "learned tile counts");
         }
     }
 }

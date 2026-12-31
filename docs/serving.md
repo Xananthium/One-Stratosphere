@@ -110,15 +110,46 @@ Geometry scores one anchor per 32 complete keys. For each query it
 bounds how much any key can improve on the anchor. It skips the shared
 key load only when every live query in the tile proves the page strictly
 below its own cutoff. Ties stay eligible. A partial page still gets
-scored. If fewer than one in eight page tiles can be skipped, the next
-batches in that layer and slice bypass the screen. Every new slice or
-layer gets a fresh decision. Page data shares the prefill scratch space.
-If it cannot fit, the original scorer runs.
+scored. The kernel selects the exact rank over all complete page lower
+bounds. A 2,051-cell row needs 17 witnesses. Screening continues on every
+eligible batch, even if earlier batches skipped nothing. Geometry borrows
+prefill scratch and the original scorer runs when the buffers cannot fit.
 
-The engine reports compact finalist counts and separate counts of
-query pages ruled out and entire page tiles skipped. Checked-score
-counts apply only with the diagnostic comparison enabled. No extra
-host synchronization is needed for the page vote.
+The engine reports each screen, rows with zero cutoffs, unavailable
+bounds, pre-vote exclusions and actual skips. The exact diagnostic
+comparison reports checked scores separately.
+
+#### Learning which pages to omit
+
+**Approximate selection can change answers.** It is opt-in. With
+two-pass and geometry enabled, add `STRATA_SELECT_LEARNED=1` and set
+`STRATA_SELECT_PROFILE` to a writable, model-specific path outside the
+repository. Keep a separate profile for each model, layer split and
+device ordering. The single-GPU exact comparison mode disables predictions.
+
+One rotating 16-row tile per batch of at least 32 rows still sees all keys.
+The other tiles can skip the non-anchor keys on predicted low-yield pages.
+A page with a score above the strongest anchor on a sampled row is promoted
+before the other tiles run. The sample does not cover the other rows, so
+a key important only to another query can still be missed.
+
+Each layer and conversation slice maintains its own page history. For each
+GPU, indexer layer, history length range and past selection rate range,
+the engine learns how many non-anchor cells the next sampled tile selects
+per page. It spends a predicted loss budget of one pooled block (four
+cells) per query, starting with the lowest measured cost. Actual loss can
+be higher. It observes the full sample even for pages the predictor would
+have skipped. Geometry and prediction counters are separate. Subtract
+restored page tiles from learned skips to account for full rescoring.
+Sampled misses are counterfactual cell omissions on the audit tile.
+They are not a measurement of answer quality or loss on unsampled rows.
+
+Only aggregate observation counts and selected-cell totals persist in
+`<base>.gpuN`. The engine reloads them at the first eligible preparation,
+replaces the file at the existing end-of-prefill stats boundary, and
+keeps the first snapshot of each UTC day in `<base>.gpuN.history/`.
+An invalid file stays intact while learning continues in memory.
+Without a path the predictor learns in memory for this process only.
 
 ### How each stream earns another draft
 
