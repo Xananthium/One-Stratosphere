@@ -1,4 +1,4 @@
-"""Local regression checks for the three-card setup."""
+"""Local regression checks for RTX 3090 profiles."""
 import json
 from pathlib import Path
 import sys
@@ -36,6 +36,22 @@ class OneProfile(unittest.TestCase):
         self.assertEqual(cfg["env"]["STRATA_SLOT_KV_POOL_MIB"], "7320")
         self.assertEqual(Path(cfg["exe"]), ROOT / "build/one-engine")
         self.assertNotIn("vision", cfg)
+
+    def test_two_cards_share_weights_but_keep_separate_settings_and_learning(self):
+        three = self.make()
+        path = write_profile(self.out, self.model, self.table, cards=2)
+        self.assertEqual(path.name, "server-2x3090.json")
+        two = json.loads(path.read_text())
+        self.assertEqual(two["gpu"], [0, 1])
+        self.assertEqual(two["layer_split"], "auto")
+        self.assertEqual(server.parallel_slots(two), 10)
+        self.assertEqual(two["args"][two["args"].index("--conversation-cache-slots") + 1], "10")
+        self.assertNotEqual(two["expert_profile_save"], three["expert_profile_save"])
+        self.assertNotEqual(two["env"]["STRATA_SELECT_PROFILE"], three["env"]["STRATA_SELECT_PROFILE"])
+        for cfg in (two, three):
+            self.assertEqual(cfg["env"]["STRATA_SELECT_LEARNED"], "1")
+            self.assertEqual(cfg["env"]["STRATA_SELECT_TWO_PASS_MIN"], "8192")
+        self.assertEqual(self.make(), three)
 
     def test_shard_names_and_vision(self):
         target = self.out / "blob"

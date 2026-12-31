@@ -71,6 +71,8 @@ in **83 ms** at the median.
 
 ## Get started
 
+**Two RTX 3090s?** Follow the [experimental 10-stream setup](docs/prepare.md#two-rtx-3090s) after building.
+
 The [three-card setup](docs/prepare.md) uses Linux, Python 3.11 or newer,
 CMake 3.24 or newer, Ninja, a C++20 compiler and the CUDA toolkit.
 [Download the two IQ3_S shards](docs/prepare.md#download-the-weights) into

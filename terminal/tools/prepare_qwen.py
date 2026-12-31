@@ -101,7 +101,7 @@ def prepare_mtp(src, rt):
         stage.rename(rt)
 
 
-def prepare(model, mtp, out):
+def prepare(model, mtp, out, cards=3):
     # Preserve split filenames even when a snapshot uses symlinks to hash-named blobs.
     folder = model if model.is_dir() else model.parent
     first, ple = (folder / name for name in MODEL)
@@ -123,7 +123,7 @@ def prepare(model, mtp, out):
         run("iq_pack.py", "--gguf", first, "--out", partial, "--experts-bin")
         check_pack(partial)
         partial.rename(pack)
-    profile = write_profile(out, first, ple)
+    profile = write_profile(out, first, ple, cards=cards)
     print(f"Server profile at {profile}")
 
 
@@ -133,11 +133,13 @@ def main(argv=None):
     draft = parser.add_mutually_exclusive_group(required=True)
     draft.add_argument("--mtp", type=Path, help="local BF16 tensor folder, Q2_0 MTP GGUF or runtime folder")
     draft.add_argument("--fetch-mtp", action="store_true", help="fetch 31 draft tensors from Hugging Face (5.21 GB)")
+    parser.add_argument("--cards", type=int, choices=(2, 3), default=3,
+                        help="RTX 3090 profile: 2 (experimental) or 3 (default)")
     parser.add_argument("--out", type=Path, default=TOOLS.parents[1] / "models/iq3_s", help="default: models/iq3_s")
     args = parser.parse_args(argv)
     try:
         mtp = None if args.fetch_mtp else args.mtp.expanduser().absolute()
-        prepare(args.model.expanduser().absolute(), mtp, args.out.expanduser().absolute())
+        prepare(args.model.expanduser().absolute(), mtp, args.out.expanduser().absolute(), cards=args.cards)
     except (ValueError, OSError, HTTPException, KeyError, TypeError, subprocess.CalledProcessError) as e:
         parser.error(str(e))
 

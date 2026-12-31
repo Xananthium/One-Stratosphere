@@ -1,4 +1,4 @@
-# Set up the three-card server
+# Set up One Stratosphere on RTX 3090s
 
 [One Stratosphere](../README.md) · [Serving text and images](serving.md) · [Measured hardware](benchmarks.md#the-machine)
 
@@ -33,6 +33,48 @@ curl -fL --retry 3 -C - "$base/$name" -o "$dir/$name"
 | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 54,817,524,224 |
 | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf` | 28,800,138,432 |
 | `mmproj-Qwen3.8-Flash-Next-BF16.gguf` | 907,543,008 |
+
+## Two RTX 3090s
+
+After building and downloading the same IQ3_S shards, run these commands
+instead of the three-card commands below. This is an **untested starting
+point** for two 24 GB cards. The full expert set still needs host RAM.
+
+```sh
+./one-stratosphere prepare --model /data/IQ3_S --fetch-mtp --cards 2
+./one-stratosphere serve --config models/iq3_s/server-2x3090.json --port 8001
+```
+
+The profiles share the model pack and draft weights. Each has its own
+configuration and learned routing and selection files. Keep the explicit
+`--config` when restarting on two cards.
+
+| Setting | Two cards (suggested) | Three cards (production) |
+| --- | --- | --- |
+| GPU IDs | 0, 1 | 0, 1, 2 |
+| Layer boundaries | Automatic | 17, 34 |
+| Concurrent and cached conversation slots | 10 each | 16 each |
+| KV pool per GPU | 7,320 MiB | 7,320 MiB |
+
+Both [generated profiles](../terminal/tools/one_profile.py) keep Q4_0 KV,
+262,144 maximum context tokens, automatic expert caching and prefill,
+MTP drafting, and vision when the projector is present. Both enable learned
+selection, compact geometry and two-pass selection with thresholds of
+8,192 tokens and 8 batches. Existing JSON files are preserved. To refresh a
+profile, move its JSON file aside before preparing again.
+
+Our production host also uses these machine-specific entries in the
+`args` array. We leave them out of both defaults. Only add CPU affinity
+if those cores are available, and supply your own matching control vector
+if you want the same projection.
+
+```json
+[
+  "--aux-cpus", "2-19",
+  "--control-vector", "/data/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf",
+  "--control-vector-layer-range", "4", "44", "--cvec-mode", "project"
+]
+```
 
 ## Prepare the model
 
