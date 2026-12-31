@@ -486,7 +486,7 @@ bool MtpDrafter::allocate_workspace(bool batch, std::string& err) {
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(kRowWords);
-        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
+        ident_ = batch ? nullptr : b.take<int32_t>(T * (uint64_t) cap_);
         // The batch loop consumes the entire input before writing its output.
         R_ = b.take<float>(T * HC * N);
         Rin_ = batch ? R_ : b.take<float>(T * HC * N);
@@ -531,7 +531,7 @@ bool MtpDrafter::allocate_workspace(bool batch, std::string& err) {
     real.base = (uint8_t*) arena_;
     carve(real);
     vram_ += count.used;
-    {
+    if (!batch) {
         std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
         for (uint64_t t = 0; t < T; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
@@ -1315,11 +1315,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
-        else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        else if (!batch_rows_ && window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
 #if STRATA_CUDA_DRAFT_EXIT
-        if (batch_rows_) mtp_attention(batch_rows_, T, qcur_, ident_, step, cap_, s, attn_, cs);
+        if (batch_rows_) mtp_attention(batch_rows_, T, qcur_, nullptr, step, cap_, s, attn_, cs);
         else
 #endif
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
@@ -2293,6 +2293,7 @@ bool MtpBatch::launch(const Request* requests, int count, std::string& err) {
             in.row = {qsa_attn_pools(d.st_), d.st_.host.k_q4, d.st_.host.v_q4, d.attn_scratch_,
                       d.m_out_, d.m_prob_, sample ? d.cparams_ : nullptr, d.cring_, d.m_q_, d.cscratch_,
                       r.depth, 0, r.min_p};
+            in.row.window = int(d.window_);
             if (sample && r.fit) {
                 in.row.draft.plan = {r.draft_budget, r.draft_stop, *r.fit, r.row_price};
                 in.row.features = d.m_prob_ + d.max_t_;

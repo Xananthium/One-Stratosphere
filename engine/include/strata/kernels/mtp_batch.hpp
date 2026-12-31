@@ -22,6 +22,7 @@ struct MtpRow {
     float min_p;
     DraftProgress draft{};
     float* features = nullptr;
+    int window = 0;  // positive: recent cells only; zero: all visible cells
 };
 
 #if STRATA_CUDA_DRAFT_EXIT
@@ -46,6 +47,7 @@ void mtp_advance(cudaGraphConditionalHandle handle, MtpRow* rows, int n, int32_t
 void mtp_append(const MtpRow* rows, int n, const float* k, const float* v, const int32_t* steps,
                 const QsaShapes& shape, cudaStream_t stream);
 bool mtp_attention_supported();
+// With null ids each row reads its contiguous suffix [n_kv - width, n_kv).
 void mtp_attention(const MtpRow* rows, int n, const float* q, const int32_t* ids,
                    const int32_t* steps, int64_t cap, const QsaShapes& shape,
                    float* output, cudaStream_t stream);

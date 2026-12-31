@@ -240,6 +240,13 @@ void batch(Buffers* d, cudaStream_t stream, int n) {
             h.logits[t * nv + nv - 1] = -1.5f;
             plan.fit.slope = .42f;
             for (int j = 0; j < depth; ++j) plan.fit.bias[j] = (t % 2 ? -1.2f : 1.1f) - .09f * j;
+            // Identical confidence and survival values across lanes put
+            // ties on both sides of the verifier budget.
+            if (rep >= 36) {
+                plan.fit.slope = 0;
+                for (int j = 0; j < depth; ++j) plan.fit.bias[j] = 1.f;
+            }
+            r.window = t == 0 ? 0 : t == 1 ? 1 : 22;
             if (rep % 6 == t) plan.budget = -1;
             if (rep % 12 == t) {
                 r.params = nullptr;
@@ -255,10 +262,16 @@ void batch(Buffers* d, cudaStream_t stream, int n) {
         reference(h, n, counts, features);
         check(cudaMemcpyAsync(d, &h, sizeof h, cudaMemcpyHostToDevice, stream));
         check(mtp_gather(in, n, d->rows, d->residual, heads, d->tokens, d->steps, d->positions, heads, stream));
+        int32_t initial[width * kStepCount]{};
+        check(cudaMemcpyAsync(initial, d->steps, sizeof initial, cudaMemcpyDeviceToHost, stream));
         check(cudaGraphLaunch(exec, stream));
         check(cudaMemcpyAsync(&h, d, sizeof h, cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
         for (int t = 0; t < n; ++t) {
+            const int window = in.lane[t].row.window, cells = in.lane[t].cell + 1;
+            require(initial[t * kStepCount + kStepNKv] == cells &&
+                    initial[t * kStepCount + kStepWidth] == (window ? std::min(cells, window) : cells),
+                    "gather publishes draft suffix");
             for (int j = 0; j < depth; ++j) {
                 require((h.out[t][j] >= 0) == (j < counts[t]), "WHILE count vs sorted edge");
                 const bool sampled = j < counts[t] && h.rows[t].params;

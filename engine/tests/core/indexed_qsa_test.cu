@@ -13,7 +13,23 @@
 #include <random>
 #include <vector>
 
+#include "../../src/kernels/cuda/draft_rank.cuh"
+
 using namespace strata::kernels;
+
+// Every Boolean threshold of four ordered eight-element chains is one
+// of 9^4 patterns. Verify all 32 ranks of each, including every tie.
+__global__ void check_draft_ranks(int* errors) {
+    const int lane = threadIdx.x;
+    int code = blockIdx.x, key = 0, ones = 0;
+    for (int row = 0; row < 4; ++row) {
+        const int n = code % 9;
+        code /= 9;
+        if (row == lane / 8) key = int(lane % 8 < n);
+        ones += n;
+    }
+    if (draft_rank::merge(key) != int(lane < ones)) atomicAdd(errors, 1);
+}
 static void ck(cudaError_t e) {
     if (e == cudaSuccess) return;
     std::fprintf(stderr, "indexed_qsa: %s\n", cudaGetErrorString(e));
@@ -65,6 +81,13 @@ static float time_us(const Graph& graph, cudaStream_t stream) {
 }
 
 int main() {
+    int* errors = upload(std::vector<int>{0});
+    check_draft_ranks<<<9 * 9 * 9 * 9, 32>>>(errors);
+    int failures;
+    ck(cudaMemcpy(&failures, errors, sizeof failures, cudaMemcpyDeviceToHost));
+    ck(cudaFree(errors));
+    if (failures) { std::fprintf(stderr, "%d draft ranks differ\n", failures); return 2; }
+    std::puts("draft ranks: all 6561 monotone Boolean tiles match");
     constexpr int W=kWindowMaxT, N=5, C=4096, B=C/4+2, D=128, H=24*256, KV=2*256;
     const auto s=qsa_real_shapes();
     const int cap=qsa_selection_width(C,s);
@@ -241,7 +264,7 @@ int main() {
     Graph selection(cs, [&] {
         qsa_indexed_topk(logits, steps, W, stride_b, cap, s, ids, scratch, stride, cs);
     });
-    for (int length : {deep, 512, 98119}) {
+    auto check_selection = [&](int length) {
         std::vector<int32_t> st(W * kStepCount);
         for (int t = 0; t < W; ++t) qsa_step_fill(&st[t * kStepCount], length - 1 - (t % 4), s);
         ck(cudaMemcpy(steps, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
@@ -251,6 +274,31 @@ int main() {
         qsa_block_topk(logits, steps, W, stride_b, cap, s, other, cs);
         ck(cudaStreamSynchronize(cs));
         same("deep selection", ids, other, W * cap);
+    };
+    for (int length : {deep, 512, 98119, 32770, 32768, 32772}) check_selection(length);
+    // Put the partial block above, at and below the 2051-cell cutoff.
+    // With 512 full high blocks, tail weights 1, 2 and 3 can change
+    // which bin is refined. Exercise both saturated bins, a compact
+    // cutoff, a broad interior tie and values differing by one low bit.
+    for (int length : {deep, 32772, 98120}) {
+        for (int t=0;t<W;++t) {
+            const int cells = length - (t % 4), n = (cells + 3) / 4;
+            auto* row = values_b.data() + t * stride_b;
+            for (int j=0;j<n;++j) {
+                const uint32_t bits = 0x40000000u + (rng() & 0xfffffu);
+                float close;
+                std::memcpy(&close, &bits, sizeof close);
+                switch ((t / 4 + length / 4) % 4) {
+                case 0: row[j] = j < 512 ? 8.f : j < 610 ? 2.f : 1.f; break;
+                case 1: row[j] = close; break;
+                case 2: row[j] = (j % 5 == 0) ? 0x1p-100f : 0x1p-90f; break;
+                default: row[j] = (j % 5 == 0) ? 0x1p90f : 0x1p100f; break;
+                }
+            }
+            row[n-1] = length == deep ? 16.f : length == 32772 ? 2.f : 0.f;
+        }
+        ck(cudaMemcpy(logits, values_b.data(), values_b.size()*sizeof(float), cudaMemcpyHostToDevice));
+        check_selection(length);
     }
     ck(cudaFree(logits));
 #if STRATA_CUDA_DRAFT_EXIT
@@ -289,6 +337,24 @@ int main() {
             ck(cudaStreamSynchronize(cs));
             same("draft attention",a,b,n*H);
         }
+    }
+    // A null selection reads the same recent suffix as the materialized
+    // IDs, including nonaligned starts, masked pages, and stopped rows.
+    Graph suffix(cs,[&] { mtp_attention(draft_rows,lanes,q,nullptr,steps,span,s,a,cs); });
+    for (int start : {0, 3, 127, 2047}) {
+        std::vector<int32_t> st(lanes*kStepCount);
+        for (int t=0;t<lanes;++t) {
+            const int width = t == 0 ? 0 : t == 1 ? 1 : t == 2 ? 65 : C - 2047;
+            st[t*kStepCount+kStepNKv]=start+width;
+            st[t*kStepCount+kStepWidth]=width;
+            for (int j=0;j<width;++j) cells[t*span+j]=start+j;
+        }
+        ck(cudaMemcpyAsync(window,cells.data(),cells.size()*sizeof(int32_t),cudaMemcpyHostToDevice,cs));
+        ck(cudaMemcpyAsync(steps,st.data(),st.size()*sizeof(int32_t),cudaMemcpyHostToDevice,cs));
+        suffix.run(cs);
+        mtp_attention(draft_rows,lanes,q,window,steps,span,s,b,cs);
+        ck(cudaStreamSynchronize(cs));
+        same("implicit draft suffix",a,b,lanes*H);
     }
     ck(cudaFree(window));
     ck(cudaFree(draft_rows));

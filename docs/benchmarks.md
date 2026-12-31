@@ -219,6 +219,32 @@ STRATA_SELECT_COMPACT=1 STRATA_SELECT_GEOMETRY=1 build/qsa_two_pass_parity --ben
 ctest --test-dir build -R '^qsa_(two_pass|geometry|compact|learned)_parity$' --output-on-failure
 ```
 
+### Decode selection and draft replay
+
+On the SM86 indexed Q4 path, the first histogram counts pooled blocks.
+Converting the counts to cells requires one adjustment for the last,
+possibly partial block. A cutoff in an interior bin fixes the high 12
+bits of the selected score. The remaining two radix passes resolve the
+low bits. The edge bins cover multiple prefixes and retain all three
+passes. Equal scores still select cells in source order.
+
+A batched draft now reads cell `n_kv - width + j` directly. Window size,
+page mapping, and the target model's context are unchanged. Four draft
+chains carry at most eight prefix probabilities each. Within a chain
+they can only decrease. Interleaving them gives an array already ordered
+at gap four. The [gap-order lemmas](https://github.com/constantterm/gln/blob/9924a353b78b2920c20fdf585ae0e302d6206451/ForMathlib/Circuit/Shellsort.lean#L35-L70)
+give a seven-pass merge for the marginal draft probability. Each pass
+at gap h uses the previously established orders at 2h and 3h. This
+changes how the draft budget threshold is computed, preserving the
+existing acceptance policy.
+
+On a CUDA build with conditional graph support, run
+`ctest --test-dir build -R '^(indexed_qsa_test|mtp_adaptive_draft_test)$' --output-on-failure`.
+The tests include every Boolean threshold pattern of four eight-position
+chains, replay with changing lengths, partial tails, ties, and comparison
+with explicit window IDs. Use measured token deltas over intervals with
+the same live decoding slots to report throughput at a given concurrency.
+
 ## Repeat the runs
 
 Use an idle server with eight available slots and an empty prompt cache.

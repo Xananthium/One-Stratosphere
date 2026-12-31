@@ -1170,6 +1170,7 @@ constexpr int IX_PARTS = 8, IX_BINS = 1024, IX_LIMIT = 65536 + 2;
 constexpr int IX_CAP = 4096, IX_DIRECT = 8192;
 struct IndexedCandidates {
     int hist[IX_PARTS][IX_BINS], count;
+    int cutoff, above;   // packed bin and number of cells strictly above it, even on overflow
     float scores[IX_CAP];
     int blocks[IX_CAP];
 };
@@ -1187,12 +1188,16 @@ __device__ __forceinline__ int indexed_warp_prefix(int value, int* totals) {
 #endif
 }
 
+// Keep 12 high bits in the ordinary positive score range with the same
+// 1024 histogram slots. The edge bins are ordered but not unique prefixes;
+// a cutoff in either one still uses the full 32-bit refinement.
+constexpr int IX_BASE = 0xc00 - IX_BINS / 2;
 __device__ __forceinline__ unsigned indexed_bin(float score) {
-    return order_key(score) >> 22;
+    return min(IX_BINS - 1, max(0, int(order_key(score) >> 20) - IX_BASE));
 }
 
-// Partition contiguous ranges. An unweighted coarse histogram, as in
-// vLLM persistent_topk, is enough to keep a superset of the winners.
+// Count blocks per partition for stable packing. Only one block, the
+// last in the original row, can have a weight smaller than R.
 __global__ void __launch_bounds__(256) indexed_coarse_kernel(
         const float* __restrict__ scores, const int32_t* __restrict__ steps,
         int64_t max_blocks, IndexedCandidates* __restrict__ scratch) {
@@ -1210,10 +1215,9 @@ __global__ void __launch_bounds__(256) indexed_coarse_kernel(
     for (int i = t; i < IX_BINS; i += 256) scratch[blockIdx.y].hist[part][i] = hist[i];
 }
 
-// Each part finds the same cutoff, and its own offset in ascending
-// block order. Keep the entire cutoff bin. Whatever the scores, m
-// nonempty blocks carry at least R*m - (R-1) cells. A broad tie can
-// exceed IX_CAP, in which case the final kernel uses the original row.
+// Each part finds the same cell-weighted cutoff and its own offset
+// in ascending block order. The entire cutoff bin survives, including
+// ties. Overflow still refines the original row with the same prefix.
 __global__ void __launch_bounds__(TK_T) indexed_pack_kernel(
         const float* __restrict__ scores, const int32_t* __restrict__ steps,
         int64_t max_blocks, IndexedCandidates* __restrict__ scratch) {
@@ -1225,7 +1229,8 @@ __global__ void __launch_bounds__(TK_T) indexed_pack_kernel(
     auto& dst = scratch[blockIdx.y];
     const float* sc = scores + blockIdx.y * max_blocks;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, part = blockIdx.x;
-    const int need = (st[kStepWidth] + 2 * (R - 1)) / R;
+    const int missing = n * R - st[kStepNKv];
+    const int last = missing ? int(indexed_bin(sc[n - 1])) : -1;
     const int bin = IX_BINS - 1 - t;
     int sum = 0, before = 0;
 #pragma unroll
@@ -1237,11 +1242,19 @@ __global__ void __launch_bounds__(TK_T) indexed_pack_kernel(
     int total;
     const int above = block_excl_scan(sum, scan, total);
     const int prior = block_excl_scan(before, scan, total) + before;
-    if (above < need && above + sum >= need) {
+    // The partial block reduces the mass above its bin only when it
+    // is itself above. It reduces the inclusive mass also on equality.
+    const int higher = above * R - (last > bin ? missing : 0);
+    const int through = (above + sum) * R - (last >= bin ? missing : 0);
+    if (higher < st[kStepWidth] && through >= st[kStepWidth]) {
         cutoff = bin;
         offset = prior;
         count = above + sum;
-        if (part == 0) dst.count = above + sum;
+        if (part == 0) {
+            dst.count = above + sum;
+            dst.cutoff = bin;
+            dst.above = higher;
+        }
     }
     __syncthreads();
     if (count > IX_CAP) return;
@@ -1268,8 +1281,8 @@ __global__ void __launch_bounds__(TK_T) indexed_pack_kernel(
     }
 }
 
-// Refine all 32 bits by weighted radix selection, including the tail.
-// Short rows and candidate overflow take the same exact algorithm.
+// Reuse the weighted partition when it identifies a unique high digit.
+// All remaining bits are refined before resolving ties in block order.
 __global__ void __launch_bounds__(TK_T) indexed_topk_kernel(
         const float* __restrict__ scores, const int32_t* __restrict__ steps,
         int64_t max_blocks, int64_t cap, int32_t* __restrict__ ids,
@@ -1295,10 +1308,15 @@ __global__ void __launch_bounds__(TK_T) indexed_topk_kernel(
         if (map[nb - 1] != full) tail = 0;
         full = nb - (tail != 0);
     }
-    unsigned prefix = 0;
-    int gt = 0;
+    // Replayed short rows share this scratch with attention. They have
+    // no histogram for this invocation and must not inspect stale state.
+    const int high = cells > IX_DIRECT * R ? row.cutoff : 0;
+    const bool ranked = high > 0 && high < IX_BINS - 1;
+    unsigned prefix = ranked ? unsigned(IX_BASE + high) << 20 : 0u;
+    int gt = ranked ? row.above : 0;
 #pragma unroll
     for (int shift = 20; shift >= 0; shift -= 10) {
+        if (shift == 20 && ranked) continue;
         const int bins = shift == 20 ? 4096 : 1024;
         const unsigned mask = shift == 20 ? 0u : (0xffffffffu << (shift + 10));
         for (int i = t; i < bins; i += TK_T) hist[i] = 0;

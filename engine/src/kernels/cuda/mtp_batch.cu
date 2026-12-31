@@ -2,9 +2,17 @@
 
 #if STRATA_CUDA_DRAFT_EXIT
 #include "q4_pack.cuh"
+#include "draft_rank.cuh"
 
 namespace strata::kernels {
 namespace {
+
+// Record the actual contiguous draft span when publishing the step. The
+// attention grid reconstructs each logical cell, including on ring wraps.
+__device__ __forceinline__ int4 draft_step(int size, int window) {
+    const int width = window > 0 ? min(size, window) : size;
+    return make_int4(size ? size - 1 : 0, size, size / 4, width);
+}
 
 // Pass the few inputs by value. A second verdict can queue immediately on
 // this stream without overwriting mapped staging still in use by the first.
@@ -19,7 +27,7 @@ __global__ void gather(MtpInputs inputs, MtpRow* rows, float* residual, int stri
         rows[t] = in.row;
         tokens[t] = in.token;
         const int size = in.cell + 1;
-        reinterpret_cast<int4*>(steps)[t] = make_int4(in.cell, size, size / 4, size);
+        reinterpret_cast<int4*>(steps)[t] = draft_step(size, in.row.window);
     }
 }
 
@@ -54,13 +62,12 @@ __device__ bool draft_again(const DraftProgress& d, int col, bool adaptive, bool
         // The bit patterns of nonnegative survival probabilities sort like
         // their values. Find the largest one reached by at least budget lanes.
         const int bits = drafted ? __float_as_int(d.survival[col]) : -1;
-        int lo = 0, hi = __float_as_int(1.0f);
-        while (lo < hi) {
-            const int mid = lo + (hi - lo + 1) / 2;
-            if (__popc(__ballot_sync(full, bits >= mid)) >= budget) lo = mid;
-            else hi = mid - 1;
-        }
-        edge = __int_as_float(lo);
+        // score_draft multiplies by a probability at each step, so each
+        // request's eight survival values (including padding) are ordered.
+        static_assert(columns == 8 && MtpInputs::capacity == 4);
+        const int key = max(0, min(__float_as_int(1.0f), bits));
+        const int sorted = draft_rank::merge(key);
+        edge = __int_as_float(__shfl_sync(full, sorted, budget - 1));
     }
     // Spare capacity still costs the slot's frozen verifier row price.
     if (candidate) edge = fmaxf(edge, d.plan.row_price);
@@ -98,7 +105,7 @@ __global__ void advance(cudaGraphConditionalHandle handle, MtpRow* rows, int n, 
         }
         tokens[t] = more ? ids[t] : 0;
         const int size = more ? steps[t * kStepCount] + 2 : 0;
-        reinterpret_cast<int4*>(steps)[t] = make_int4(more ? size - 1 : 0, size, size / 4, size);
+        reinterpret_cast<int4*>(steps)[t] = draft_step(size, r.window);
         if (t == 0) cudaGraphSetConditional(handle, any);
     }
 }
