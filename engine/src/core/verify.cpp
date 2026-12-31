@@ -778,6 +778,10 @@ Verifier::~Verifier() {
     if (h_draw_) cudaFreeHost(h_draw_);
     if (d_draw_) cudaFree(d_draw_);
     if (qcnt_) cudaFree(qcnt_);
+#if STRATA_CUDA_Q6_HEAD
+    strata::kernels::q6_lookup::destroy(lookup_);
+    lookup_ = nullptr;
+#endif
     if (gate6_) cudaFree(gate6_);
     if (h_gate6_) cudaFreeHost(h_gate6_);
     if (slot_off_d_) cudaFree(slot_off_d_);
@@ -927,6 +931,25 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
+    return update_lookup_bias(err);
+}
+
+// Indexed save graphs read the current row's device sampling descriptor.
+// Other captured layouts do not carry one. Keep those dense while any
+// explicit bias is in use so even a normally unlikely token can be forced.
+bool Verifier::update_lookup_bias(std::string& err) {
+#if STRATA_CUDA_Q6_HEAD
+    if (lookup_) {
+        bool any = sampling_.logit_bias != nullptr;
+        for (const auto& sp : slot_sp_) any |= sp.logit_bias != nullptr;
+        try {
+            strata::kernels::q6_lookup::set_bias(lookup_, any, cs_);
+        } catch (const std::exception& e) {
+            err = std::string("Q6 lookup bias: ") + e.what();
+            return false;
+        }
+    }
+#endif
     return true;
 }
 
@@ -1451,6 +1474,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+#if STRATA_CUDA_Q6_HEAD
+    if (last_stage() && head_ && head_->q6_lookup_pack()) {
+        try {
+            lookup_ = strata::kernels::q6_lookup::create(cs_);
+        } catch (const std::exception& e) {
+            err = std::string("Q6 lookup workspace: ") + e.what();
+            return false;
+        }
+    }
+#endif
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -3101,9 +3134,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, ExpertRep
                     // windows reuse xq_ for one mixer chunk at a time.
                     if (wide_head && h0 + HT < T) continue;
                     float* dst = head_logits_ + (wide_head ? 0 : (size_t) h0 * n_vocab_);
-                    // The last FFN has joined its shared expert, freeing mixed_.
-                    q6_head(head_->weights(), xq_, mixed_, dst, wide_head ? T : HT, cs,
-                            striped ? Q6HeadLayout::Striped : Q6HeadLayout::Gguf);
+                    const int cols = wide_head ? T : HT;
+                    if (striped && lookup_) {
+                        const auto* rows = batch_rec_ && staging_deferred_ && replay_ && d_draw_
+                            ? d_draw_->row + (wide_head ? 0 : h0) : nullptr;
+                        q6_lookup::run(lookup_, head_->q6_lookup_pack(), head_->weights(), xq_, dst, cols, rows, cs);
+                    } else {
+                        // The last FFN has joined its shared expert, freeing mixed_.
+                        q6_head(head_->weights(), xq_, mixed_, dst, cols, cs,
+                                striped ? Q6HeadLayout::Striped : Q6HeadLayout::Gguf);
+                    }
                     continue;
                 }
 #endif
@@ -6028,7 +6068,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (bias.empty()) {
         // Keep ownership of any existing allocation for reuse on this slot.
         slot_sp_[(size_t)slot].logit_bias = nullptr;
-        return true;
+        return update_lookup_bias(err);
     }
     if (bias.size() != (size_t) n_vocab_) { err = "logit_bias vocabulary size mismatch"; return false; }
     const size_t bytes = bias.size() * sizeof(float);
@@ -6039,7 +6079,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     }
     if (cudaMemcpy(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
     slot_sp_[(size_t) slot].logit_bias = slot_bias_dev_[(size_t) slot];
-    return true;
+    return update_lookup_bias(err);
 }
 
 // One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
@@ -6409,6 +6449,9 @@ std::atomic<long long> g_nf_windows{0};
 
 void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     if (gate6_count_) finish_gate6();
+#if STRATA_CUDA_Q6_HEAD
+    if (lookup_) strata::kernels::q6_lookup::report(lookup_, device_);
+#endif
     nf_row_ = -1;
     nf_pos_ = -1;
     nf_mask_ = 0;

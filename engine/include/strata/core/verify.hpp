@@ -30,6 +30,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/q6_lookup.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -792,6 +793,8 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    strata::kernels::q6_lookup::Workspace* lookup_ = nullptr;
+    bool update_lookup_bias(std::string& err);
     int max_t_ = 0;
     bool sm86_projections_ = false;   ///< SM86 projection support on this stage, including stages without a head
     bool q6_head_ok_ = false;    ///< fixed-shape SM86 head, resolved before graph capture

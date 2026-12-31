@@ -1,6 +1,8 @@
 // SM86 projections preserving native_mmvq's dot products and reduction order.
 // Only the Q6_K vocabulary heads change weight layout, in place at startup.
 #include "strata/kernels/q6_head.hpp"
+#include "strata/kernels/q6_lookup.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -180,6 +182,36 @@ __global__ void project(const Weight* __restrict__ weights, const Layout* __rest
     // Rows == 0 shares the kernel between both full-grid mixer shapes.
     const int stride = Rows ? Rows : int(gridDim.x) * kWarps;
     if (col < Cols && lane == s26ts::tsum_lane<P>(col)) logits[col * stride + row] = value;
+}
+
+// Replay a row's exact reduction in the striped layout. Explicit logit
+// bias may promote an arbitrary row or ban every shortlisted token. In
+// that case, walk the entire vocabulary for that column. The device draw
+// descriptor is refreshed on every indexed replay, including mixed batches.
+__global__ void project_selected(const uint8_t* __restrict__ weights, const Q81* __restrict__ q,
+                                 const int* __restrict__ ids, float* __restrict__ logits,
+                                 const BatchSampleRow* draws, const int* bias, unsigned long long* counts) {
+    constexpr int K = q6_lookup::keep;
+    static_assert(K % kWarps == 0 && kWidth == q6_lookup::width && kVocab == q6_lookup::vocab);
+    const int col = blockIdx.y, lane = threadIdx.x % 32;
+    const int i = blockIdx.x * kWarps + threadIdx.x / 32;
+    const bool all = draws ? draws[col].params.logit_bias != nullptr : *bias != 0;
+    if (i == 0 && lane == 0) atomicAdd(counts + int(all), 1ull);
+    q += col * (kWidth / 32);
+    for (int at = i; at < (all ? kVocab : K); at += K) {
+        const int row = all ? at : ids[col * K + at];
+        float sum = 0;
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            float acc = 0;
+#pragma unroll
+            for (int k = v; k < kBlocks; k += 4)
+                acc = dot(load<kVocab>(weights, row, k, lane), activation(q, k, lane), acc);
+            sum += acc;
+        }
+        const float value = s26ts::tplain<16>(sum);
+        if (!lane) logits[col * kVocab + row] = value;
+    }
 }
 
 template<int Cols, int Rows, typename Weight>
@@ -434,6 +466,12 @@ void dispatch_columns(int ncols, Launch launch) {
 }
 
 }  // namespace
+
+void q6_lookup::gather(const void* weights, const void* q8, const int* ids, float* logits, int cols,
+                       const BatchSampleRow* rows, const int* any_bias, unsigned long long* counts, void* stream) {
+    project_selected<<<dim3(keep / kWarps, cols), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(weights), static_cast<const Q81*>(q8), ids, logits, rows, any_bias, counts);
+}
 
 bool sm86_projection_supported(int device, int n_in) {
     if (n_in != kWidth) return false;

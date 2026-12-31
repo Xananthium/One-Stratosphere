@@ -13633,6 +13633,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        const auto& target_head = last_st ? last_st->head : native_head;
+        if (const char* path = std::getenv("STRATA_Q6_LOOKUP"); path && *path &&
+            (!target_head.q6_lookup_pack() || !target_head.q6_striped())) {
+            std::fprintf(stderr, "STRATA_Q6_LOOKUP needs a striped batch MTP target\n");
+            return 1;
+        }
 #endif
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)

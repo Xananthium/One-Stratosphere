@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/kernels/q6_lookup.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 
 namespace strata::core {
 
@@ -23,6 +25,8 @@ NativeHead::~NativeHead() {
 void NativeHead::unload() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+    if (lookup_pack_) cudaFree(lookup_pack_);
+    lookup_pack_ = nullptr;
     if (scratch_) cudaFree(scratch_);
     if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
     else if (weights_) cudaFree(weights_);
@@ -106,6 +110,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+#if STRATA_CUDA_Q6_HEAD
+        // Bind before striping, while the original GGUF bytes are still available.
+        // The automatic expert budget sees the pack as already resident.
+        if (const char* path = std::getenv("STRATA_Q6_LOOKUP"); path && *path) {
+            try {
+                if (host_ || !kernels::q6_head_supported(device_, type_, n_in_, n_out_))
+                    throw std::runtime_error("STRATA_Q6_LOOKUP needs a resident SM86 Q6_K target");
+                lookup_pack_ = kernels::q6_lookup::upload(path, gguf.tensor_data(*tensor));
+            } catch (...) {
+                unload();
+                throw;
+            }
+        }
+#endif
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -135,7 +153,7 @@ void NativeHead::prepare_q6() {
 #endif
 
 bool NativeHead::to_host(std::string& err) {
-    if (q6_striped_) return false;
+    if (q6_striped_ || lookup_pack_) return false;
     if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;

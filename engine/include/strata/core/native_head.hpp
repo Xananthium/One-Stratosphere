@@ -34,6 +34,7 @@ public:
     /// Call once after all GGUF row gathers and before any graph capture.
     void prepare_q6();
     bool q6_striped() const { return q6_striped_; }
+    const void* q6_lookup_pack() const { return lookup_pack_; }
 #endif
     /// GGUF blocks until prepare_q6 selects the striped projection layout.
     const void* weights() const { return weights_; }
@@ -46,6 +47,7 @@ public:
 
 private:
     bool q6_striped_ = false;
+    void* lookup_pack_ = nullptr;   ///< immutable, shared by the target verifiers
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;

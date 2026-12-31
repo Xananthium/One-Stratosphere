@@ -110,7 +110,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   if(STRATA_ENABLE_CUDA)
-    target_sources(strata_kernels PRIVATE src/kernels/cuda/mtp_batch.cu src/kernels/cuda/q6_head.cu)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/mtp_batch.cu src/kernels/cuda/q6_head.cu
+                   src/kernels/cuda/q6_lookup.cu)
+    target_link_libraries(strata_kernels PRIVATE CUDA::cublas)
+    if(STRATA_BUILD_TESTS)
+      add_executable(q6_lookup_test tests/cuda/q6_lookup_test.cpp)
+      target_link_libraries(q6_lookup_test PRIVATE strata_kernels CUDA::cudart)
+    endif()
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
