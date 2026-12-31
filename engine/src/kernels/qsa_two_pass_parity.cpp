@@ -4,7 +4,8 @@
 // exactly the ids it returns over qsa_block_scores_tc's row, every scored-again block must hold today's score bit for
 // bit, and every kept single-pass score must lie inside its bound (qsa_two_pass_check's counters).  Then, for the
 // larger cases, the time of each scorer (one synthetic run, not a benchmark).  Needs CUDA sm_80+ (77 = skipped
-// otherwise, and on HIP).
+// otherwise, and on HIP).  The paged cases compare fragmented slot storage against the same keys in logical order.
+#include "strata/core/slot_blocks.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
@@ -31,15 +32,15 @@ void ck(cudaError_t e) {
     }
 }
 
-enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kKinds };
+enum Kind { kNormal, kIndexer, kWide, kSmall, kNear, kDup, kTied, kKinds };
 const char* kKindName[kKinds] = {"normal", "indexer-like", "wide magnitudes", "small integers", "near-duplicate keys",
-                                 "duplicate keys"};
+                                 "duplicate keys", "three repeated keys"};
 
-struct Case { int64_t ctx, queries; Kind kind; bool time; };
+struct Case { int64_t ctx, queries; Kind kind; bool time; bool paged = false; };
 
 // stride: the score row's stride in blocks; 0 = the case's own (ctx / 4 + 2), else the engine's (--max-context 262144:
 // 65,538, so qsa_block_topk takes the engine's dispatch on this card)
-bool run(const Case& c, int64_t stride) {
+bool run(const Case& c, int64_t stride, bool benchmark = false) {
     const auto s = k::qsa_real_shapes();
     const int64_t D = s.idx_dim, H = s.idx_n_head, own = c.ctx / s.idx_block + 2;
     const int64_t max_blocks = stride > own ? stride : own;
@@ -66,6 +67,8 @@ bool run(const Case& c, int64_t stride) {
             }
         } else if (c.kind == kNear && b > 0 && coin(rng) < 5) {   // half the keys a hair from the one before
             for (int i = 0; i < D; ++i) kb[i] = kb[i - D] * (1.0f + 1e-6f * nd(rng));
+        } else if (c.kind == kTied && b >= 3) {   // more ties at the cut-off than fit in the re-score lists
+            std::copy_n(pooled.data() + (b % 3) * D, D, kb);
         } else if (c.kind == kDup && b >= 8 && coin(rng) < 5) {   // half the keys copies of an earlier one: exact ties
             const int64_t src = (int64_t) (rng() % (uint32_t) b);
             std::memcpy(kb, pooled.data() + src * D, (size_t) D * 4);
@@ -125,10 +128,31 @@ bool run(const Case& c, int64_t stride) {
         std::exit(77);
     }
     k::qsa_block_topk(ref, dt, nq, max_blocks, cap, s, ref_ids, nullptr, active);
+
+    // Leave the 3xTF32 reference contiguous.  For two-pass, put successive slot blocks in descending odd
+    // physical slots with gaps.  A scorer ignoring the page table would read different keys.
+    float* scattered = nullptr;
+    int32_t* pages = nullptr;
+    if (c.paged) {
+        const int n = strata::core::SlotBlockTable::count(c.ctx);
+        strata::core::SlotBlockPool pool(2 * n, {});
+        strata::core::SlotBlockTable slots(pool, 0, c.ctx);
+        for (int i = n; i > 0; --i) slots.ids.push_back(2 * i - 1);
+        std::vector<int32_t> table(std::max<int64_t>(max_blocks, n * slots.pages));
+        slots.fill_pages(table.data(), 0, n);
+        std::vector<float> physical((size_t) (2 * n * slots.pages * D));
+        for (int64_t b = 0; b < active; ++b)
+            std::copy_n(pooled.data() + b * D, D, physical.data() + table[b] * D);
+        ck(cudaMalloc(&scattered, physical.size() * sizeof(float)));
+        ck(cudaMalloc(&pages, table.size() * sizeof(int32_t)));
+        ck(cudaMemcpy(scattered, physical.data(), physical.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(pages, table.data(), table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    const k::QsaKeys keys{c.paged ? scattered : dp, pages};
     unsigned long long st0[tp::kStatCount];
     k::qsa_two_pass_stats(st0, true, nullptr);   // zero the counters
-    if (!k::qsa_two_pass_keys(dp, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
-        !k::qsa_block_scores_two_pass(dp, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active)) {
+    if (!k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr) ||
+        !k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active)) {
         std::fprintf(stderr, "FAIL: the two-pass scorer did not run (ctx %lld)\n", (long long) c.ctx);
         return false;
     }
@@ -154,13 +178,54 @@ bool run(const Case& c, int64_t stride) {
     const uint32_t rb = (uint32_t) st[tp::kChkRatioMax];
     std::memcpy(&ratio, &rb, 4);
     const unsigned long long kept = st[tp::kStQueries] - st[tp::kStFull];
-    std::printf("%s ctx=%7lld stride=%5lld queries=%3lld %-20s: ids %lld queries differ (%lld ids compared); scored "
+    std::printf("%s ctx=%7lld stride=%5lld queries=%3lld %-20s%s: ids %lld queries differ (%lld ids compared); scored "
                 "again %llu (%.1f per query), %llu of %llu scored-again blocks not bitwise; flagged %llu (%llu tiles in "
                 "full); kept %llu, outside the bound %llu, max |S1-S3|/eps %.4f\n",
                 ok ? "ok  " : "FAIL", (long long) c.ctx, (long long) max_blocks, (long long) nq, kKindName[c.kind],
-                (long long) bad_q, (long long) compared, st[tp::kStBand], kept ? (double) st[tp::kStBand] / kept : 0.0,
+                c.paged ? " (paged)" : "", (long long) bad_q, (long long) compared, st[tp::kStBand], kept ? (double) st[tp::kStBand] / kept : 0.0,
                 st[tp::kChkRescoredDiff], st[tp::kChkRescored], st[tp::kStFull], st[tp::kStFullTiles], st[tp::kChkKept],
                 st[tp::kChkKeptOut], (double) ratio);
+    if (ok && benchmark) {
+        // Repeat the same synthetic batch. Both paths read the slot table and run top-k. Charge one
+        // preparation of the key norms for a short slice or eight full batches sharing the same keys.
+        const int batches = nq == nq_cap ? 8 : 1;
+        constexpr int repeats = 4, samples = 9;
+        cudaEvent_t start, stop;
+        ck(cudaEventCreate(&start)); ck(cudaEventCreate(&stop));
+        auto trial = [&](bool fast) {
+            ck(cudaEventRecord(start));
+            for (int r = 0; r < repeats; ++r) {
+                if (fast && !k::qsa_two_pass_keys(keys, last_nbid, nq_cap, max_blocks, scratch, sbytes, nullptr))
+                    std::exit(1);
+                for (int j = 0; j < batches; ++j) {
+                    const bool scored = fast
+                        ? k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch,
+                                                        sbytes, nullptr, active)
+                        : k::qsa_block_scores_tc(keys, dd, dq, dt, nq, max_blocks, s, ref, nullptr, active);
+                    if (!scored) std::exit(1);
+                    k::qsa_block_topk(fast ? two : ref, dt, nq, max_blocks, cap, s,
+                                      fast ? two_ids : ref_ids, nullptr, active);
+                }
+            }
+            ck(cudaEventRecord(stop));
+            ck(cudaEventSynchronize(stop));
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, start, stop));
+            return ms * 1000 / (repeats * batches);
+        };
+        trial(false);
+        trial(true);
+        float times[2][samples];
+        for (int i = 0; i < samples; ++i) {
+            const int first = i % 2;
+            times[first][i] = trial(first);
+            times[1 - first][i] = trial(1 - first);
+        }
+        for (auto& row : times) std::sort(row, row + samples);
+        std::printf("paged ctx=%lld rows=%lld batches=%d median us/batch: 3xTF32 %.2f two-pass %.2f\n",
+                    (long long) c.ctx, (long long) nq, batches, times[0][samples / 2], times[1][samples / 2]);
+        ck(cudaEventDestroy(start)); ck(cudaEventDestroy(stop));
+    }
     if (ok && c.time && stride > 0) {   // one synthetic observation of each scorer (the bench worker measures the engine)
         cudaEvent_t e0, e1, e2;
         ck(cudaEventCreate(&e0)); ck(cudaEventCreate(&e1)); ck(cudaEventCreate(&e2));
@@ -169,7 +234,7 @@ bool run(const Case& c, int64_t stride) {
         for (int r = 0; r < N; ++r) k::qsa_block_scores_tc(dp, dd, dq, dt, nq, max_blocks, s, ref, nullptr, active);
         ck(cudaEventRecord(e1));
         for (int r = 0; r < N; ++r)
-            k::qsa_block_scores_two_pass(dp, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active);
+            k::qsa_block_scores_two_pass(keys, dd, dq, dt, nq, nq_cap, max_blocks, s, two, scratch, sbytes, nullptr, active);
         ck(cudaEventRecord(e2));
         ck(cudaEventSynchronize(e2));
         float t3 = 0, t2 = 0;
@@ -179,13 +244,19 @@ bool run(const Case& c, int64_t stride) {
         k::qsa_two_pass_stats(st, true, nullptr);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     }
+    if (c.paged) { ck(cudaFree(scattered)); ck(cudaFree(pages)); }
     ck(cudaFree(dp)); ck(cudaFree(dd)); ck(cudaFree(dq)); ck(cudaFree(dt)); ck(cudaFree(ref)); ck(cudaFree(two));
     ck(cudaFree(ref_ids)); ck(cudaFree(two_ids)); ck(cudaFree(scratch));
     return ok;
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool benchmark = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+    if (argc != 1 && !benchmark) {
+        std::fprintf(stderr, "usage: qsa_two_pass_parity [--bench]\n");
+        return 2;
+    }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     // AMD: the two-pass scorer is CUDA-only (qsa_select.cu builds stubs under HIP), so the engine keeps today's scorer
     std::puts("SKIP: the two-pass scorer is CUDA-only");
@@ -205,12 +276,20 @@ int main() {
         std::puts("FAIL: STRATA_SELECT_TWO_PASS is set to something other than 1");
         return 1;
     }
+    if (benchmark) {
+        for (int ctx : {32768, 65536, 98304, 131072, 196608, 262144})
+            for (int rows : {16, 64, 256})
+                if (!run({ctx, rows, kIndexer, false, true}, 65538, true)) return 1;
+        return 0;
+    }
     const Case cases[] = {
         {2100, 64, kNormal, false},     {4096, 256, kNormal, false},   {9000, 37, kNormal, false},
         {20000, 256, kNormal, false},   {20481, 256, kSmall, false},   {32768, 256, kIndexer, false},
         {40000, 256, kWide, false},     {50000, 200, kNear, false},    {70000, 256, kDup, false},
         {131072, 256, kIndexer, false}, {131075, 129, kNormal, false}, {262144, 256, kIndexer, true},
         {262144, 256, kNormal, true},   {200003, 256, kSmall, false},  {65536, 256, kIndexer, true},
+        // Cross a 128-cell slot boundary and end with a partial block and a partial query tile.
+        {20615, 37, kIndexer, false, true}, {16519, 37, kTied, false, true},
     };
     bool all = true;
     for (const int64_t stride : {(int64_t) 0, (int64_t) 65538})

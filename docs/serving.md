@@ -52,6 +52,38 @@ at startup. A single `drafting` choice selects the proposer. The supplied
 profile uses native MTP. Automatic prefill fits each stage and charges
 running decode work before admitting more prompt tokens.
 
+### Two-pass selection for long prompt reads
+
+The CUDA prompt scorer can screen blocks with a cheaper TF32 pass, then
+rescore blocks near the selection boundary with the original 3xTF32
+arithmetic. Ambiguous tiles get a full rescore. This affects which scores
+are recomputed during prefill. Decode and draft verification are unchanged.
+
+Computing the key norms once per slice is expensive for short follow-ups.
+For a conservative trial on Ampere, add these entries to the existing
+`env` object in a prepared server profile and restart the engine.
+
+```json
+{
+  "STRATA_SELECT_TWO_PASS": "1",
+  "STRATA_SELECT_TWO_PASS_MIN": "24576",
+  "STRATA_SELECT_TWO_PASS_MIN_BATCHES": "8"
+}
+```
+
+Each full batch has 256 new rows. Its last row must see at least 24,576
+index blocks, including the tail, about 98K tokens of history. One slice
+must have eight such batches to pay for the norms. A partial final batch
+uses the original scorer. The scheduler never adds another conversation's
+rows to meet this minimum.
+
+Two-pass selection is off by default. With only `STRATA_SELECT_TWO_PASS=1`,
+the existing 4,096-block minimum applies and partial batches can qualify.
+A zero or absent batch minimum preserves that behavior. Set the main switch
+to `"0"` and restart to disable it. The engine reports actual calls under
+`two-pass QSA select` on supported CUDA prompt paths. A short request may
+never produce this line. See the [paired measurements](benchmarks.md#two-pass-prompt-selection).
+
 ### How each stream earns another draft
 
 Suppose four streams need their current token plus 5, 3, 2 and 2 drafts.

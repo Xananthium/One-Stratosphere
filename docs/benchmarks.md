@@ -152,6 +152,44 @@ across their histories. We varied the number of pieces for the same
 | 6 | 5,459–5,460 | 62.82 GB | 7.53 s | 117 ms |
 | 8 | 4,094–4,095 | 76.03 GB | 7.21 s | 118 ms |
 
+## Two-pass prompt selection
+
+A synthetic test on one NVIDIA A40 (CUDA 12.8, SM 86) measured scoring
+and top-k on the same fragmented slot pages. Each number is the median of
+nine CUDA event timings in microseconds per batch. Each timing repeated
+the group four times. The two scorers alternated order after warm-up.
+One key-norm pass is charged per group, sharing it across eight repeats
+of a full batch or charging the entire cost to one short batch.
+
+| History | Rows per batch | Batches per group | 3xTF32 (µs) | Two-pass (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 256 | 8 | 353.93 | 416.66 |
+| 65,536 | 256 | 8 | 634.37 | 643.37 |
+| 98,304 | 16 | 1 | 144.46 | 434.32 |
+| 98,304 | 64 | 1 | 261.50 | 510.40 |
+| 98,304 | 256 | 8 | 967.83 | 927.40 |
+| 131,072 | 256 | 8 | 1,307.22 | 1,197.46 |
+| 196,608 | 256 | 8 | 1,953.43 | 1,699.97 |
+| 262,144 | 256 | 8 | 2,602.64 | 2,181.66 |
+
+The test reuses the same synthetic queries within a group. It excludes
+the rest of attention, expert transfers, scheduling, prefix reuse and
+generation. These times help choose a [trial threshold](serving.md#two-pass-selection-for-long-prompt-reads).
+Client latency and throughput require separate serving measurements.
+
+On an idle CUDA device, build with tests enabled. Set the architecture
+to match the device. The first run checks IDs, bitwise rescoring and
+bounds, including ties and noncontiguous pages. The second checks each
+timed case against a contiguous reference before measuring both paged paths.
+
+```sh
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF \
+  -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=ON
+cmake --build build --target qsa_two_pass_parity -j 4
+./build/qsa_two_pass_parity
+./build/qsa_two_pass_parity --bench
+```
+
 ## Repeat the runs
 
 Use an idle server with eight available slots and an empty prompt cache.

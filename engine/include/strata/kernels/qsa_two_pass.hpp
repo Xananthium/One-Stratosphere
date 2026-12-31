@@ -61,6 +61,19 @@ constexpr int kSampleStride = 32;             ///< the candidate threshold comes
 /// least this many blocks (16,384 cells).  STRATA_SELECT_TWO_PASS_MIN=<blocks> moves it (0: every call).
 constexpr int64_t kMinBlocksDefault = 4096;
 
+/// Return the exclusive row limit for one slice. With min_batches set, require that many full scorer
+/// batches above the block threshold to amortize the key norms. The final partial batch stays on 3xTF32.
+/// active(i) counts the blocks visible to local row i, monotonically within this slice only.
+template<class Active>
+inline int64_t eligible_rows(int64_t rows, int64_t batch, int64_t min_batches, int64_t min_blocks, Active active) {
+    if (rows <= 0 || batch <= 0) return 0;
+    if (min_batches <= 0) return active(rows - 1) >= min_blocks ? rows : 0;
+    const int64_t full = rows / batch;
+    if (full < min_batches) return 0;
+    const int64_t first = full - min_batches;
+    return active((first + 1) * batch - 1) >= min_blocks ? full * batch : 0;
+}
+
 /// The per-query coefficients of eps_b = kl_b * P + kh_b * Q (+ kAbs), from the head norm sums a and c.
 STRATA_TP_HD inline void coefficients(double a, double c, double& P, double& Q) {
     P = (1.0 + kG3) * a * kSlack;

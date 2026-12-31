@@ -427,9 +427,37 @@ void test_rule() {
     }
 }
 
+// Compare the constant-time decision with counting qualifying batches within each conversation.
+// A merged neighbor may cross the threshold at a different offset, or have no eligible rows.
+void test_eligible_rows() {
+    constexpr int64_t batch = 256, minimum = 24576;
+    for (int64_t start : {0, 95000, 96000, 98000, 98300, 131072})
+        for (int64_t need : {0, 1, 2, 8, 9})
+            for (int64_t rows : {0, 1, 16, 64, 255, 256, 257, 2047, 2048, 2049, 2303, 2304, 4097, 11008}) {
+                auto active = [&](int64_t row) {
+                    CHECK(row >= 0 && row < rows, "read past slice at %lld", (long long) row);
+                    return (start + row + 1) / 4 + 1;
+                };
+                const int64_t limit = tp::eligible_rows(rows, batch, need, minimum, active);
+                int64_t qualified = 0;
+                for (int64_t i = batch; i <= rows; i += batch) qualified += active(i - 1) >= minimum;
+                for (int64_t i = 0; i < rows; i += batch) {
+                    const int64_t end = std::min(rows, i + batch);
+                    const bool deep = active(end - 1) >= minimum;
+                    const bool expected = deep && (!need || (qualified >= need && end - i == batch));
+                    CHECK(((i < limit) && deep) == expected, "start=%lld rows=%lld need=%lld batch offset=%lld",
+                          (long long) start, (long long) rows, (long long) need, (long long) i);
+                }
+                const bool prepare = need ? qualified >= need : rows && active(rows - 1) >= minimum;
+                const int64_t expected_end = need ? rows - rows % batch : rows;
+                CHECK(limit == (prepare ? expected_end : 0), "wrong exclusive limit for key norms");
+            }
+}
+
 }  // namespace
 
 int main() {
+    test_eligible_rows();
     test_tf32();
     test_bound();
     test_rule();

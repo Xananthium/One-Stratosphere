@@ -4241,8 +4241,8 @@ bool qsa_two_pass_on() {   // false; a set switch says once that it is not used 
 bool qsa_two_pass_check_on() { return false; }
 int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
-bool qsa_two_pass_keys(const float*, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
-bool qsa_block_scores_two_pass(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
+bool qsa_two_pass_keys(QsaKeys, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
+bool qsa_block_scores_two_pass(QsaKeys, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
                                const QsaShapes&, float*, void*, uint64_t, void*, int64_t) { return false; }
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
